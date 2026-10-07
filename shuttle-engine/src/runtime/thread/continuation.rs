@@ -1,6 +1,6 @@
 use crate::config::UNGRACEFUL_SHUTDOWN_CONFIG;
 use crate::runtime::execution::ExecutionState;
-use crate::time::get_time_model;
+use crate::time::step_time_model;
 use corosensei::Yielder;
 use corosensei::{stack::DefaultStack, Coroutine, CoroutineResult};
 use scoped_tls::scoped_thread_local;
@@ -475,7 +475,7 @@ pub fn switch() {
             ContinuationInput::Cancel => unreachable!("only a task that is between polls is cancelled"),
         }
     }
-    get_time_model().borrow_mut().step()
+    step_time_model();
 }
 
 /// Like `switch`, but does nothing where the current task can't switch: outside of an execution, while
