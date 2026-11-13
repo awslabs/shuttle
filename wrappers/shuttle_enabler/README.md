@@ -60,6 +60,7 @@ depending on it costs nothing when the feature is off.
 | `shuttle-lazy_static` | `shuttle` |
 | `shuttle-rand` | `shuttle` |
 | `shuttle-sync` | `shuttle` |
+| `shuttle-thread` | `shuttle` |
 | `determinizable_collections` | `deterministic` |
 
 Enabling the `shuttle` feature compiles all of them, including the ones you do not use.
