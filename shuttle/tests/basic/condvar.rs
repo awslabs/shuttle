@@ -339,7 +339,10 @@ fn check_producer_consumer_broken2() {
 #[test]
 #[should_panic(expected = "deadlock")]
 fn replay_producer_consumer_broken2() {
-    replay(producer_consumer_broken2, "910217c2e2f9f7c5c9b6f926004888124000a44409")
+    replay(
+        producer_consumer_broken2,
+        "910216ecb398839dced5e6b501002488240080a42801",
+    )
 }
 
 /// From "Operating Systems: Three Easy Pieces", Figure 30.12. Like `producer_consumer_broken2`, but

@@ -130,3 +130,78 @@ fn wake_during_blocked_poll() {
     );
     assert!(RAN_WAKER.load(Ordering::SeqCst), "waker was not invoked by any test");
 }
+
+// A future with a lost wakeup: a poll that a wake started checks `ready`, and registers its waker
+// again only after the notifier has set `ready` and found no waker to wake. Tokio never polls it
+// again, so Shuttle must report a deadlock. The executor must not let the wake that started the
+// poll also cause another poll after it.
+#[derive(Default)]
+struct LostWakeupState {
+    ready: bool,
+    waker: Option<Waker>,
+}
+
+fn lost_wakeup_waiter(state: Arc<Mutex<LostWakeupState>>) -> impl Future<Output = ()> {
+    let mut registered = false;
+    poll_fn(move |cx| {
+        if !registered {
+            let mut s = state.lock().unwrap();
+            if s.ready {
+                return Poll::Ready(());
+            }
+            s.waker = Some(cx.waker().clone());
+            registered = true;
+            return Poll::Pending;
+        }
+        if state.lock().unwrap().ready {
+            return Poll::Ready(());
+        }
+        state.lock().unwrap().waker = Some(cx.waker().clone());
+        Poll::Pending
+    })
+}
+
+fn lost_wakeup_notifier(state: &Mutex<LostWakeupState>) {
+    let waker = state.lock().unwrap().waker.take();
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+    let waker = {
+        let mut s = state.lock().unwrap();
+        s.ready = true;
+        s.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn wake_before_poll_is_consumed_by_spawned_task() {
+    check_dfs(
+        || {
+            let state = Arc::new(Mutex::new(LostWakeupState::default()));
+            let waiter = future::spawn(lost_wakeup_waiter(Arc::clone(&state)));
+            let notifier = thread::spawn(move || lost_wakeup_notifier(&state));
+            notifier.join().unwrap();
+            future::block_on(waiter).unwrap();
+        },
+        None,
+    );
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn wake_before_poll_is_consumed_by_block_on() {
+    check_dfs(
+        || {
+            let state = Arc::new(Mutex::new(LostWakeupState::default()));
+            let waiter = lost_wakeup_waiter(Arc::clone(&state));
+            let notifier = thread::spawn(move || lost_wakeup_notifier(&state));
+            future::block_on(waiter);
+            notifier.join().unwrap();
+        },
+        None,
+    );
+}

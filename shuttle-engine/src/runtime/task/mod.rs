@@ -495,7 +495,11 @@ impl Task {
             Box::new(move || {
                 let waker = ExecutionState::with(|state| state.current_mut().waker());
                 let cx = &mut Context::from_waker(&waker);
-                while poll_in_place(&slot, cx).is_pending() {
+                loop {
+                    ExecutionState::with(|state| state.current_mut().start_poll());
+                    if poll_in_place(&slot, cx).is_ready() {
+                        break;
+                    }
                     ExecutionState::with(|state| state.current_mut().sleep_unless_woken());
                     if thread::switch_between_polls() {
                         // Execution teardown cancelled the task (see `ExecutionState::tear_down`).
@@ -695,6 +699,13 @@ impl Task {
         if !was_woken {
             self.sleep();
         }
+    }
+
+    /// Forget any wake from before this poll, because the poll consumes it, as tokio's does. Then
+    /// `sleep_unless_woken` sees only a wake that arrived during the poll. Call this right before
+    /// each poll.
+    pub fn start_poll(&mut self) {
+        self.woken = false;
     }
 
     /// Remember that our waker has been called, and so we should not block the next time the

@@ -13,6 +13,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     let cx = &mut Context::from_waker(&waker);
 
     loop {
+        ExecutionState::with(|state| state.current_mut().start_poll());
         match future.as_mut().poll(cx) {
             Poll::Ready(result) => break result,
             Poll::Pending => {
