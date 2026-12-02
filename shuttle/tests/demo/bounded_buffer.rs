@@ -229,6 +229,6 @@ fn test_bounded_buffer_minimal_deadlock() {
 fn test_bounded_buffer_minimal_deadlock_replay() {
     replay(
         bounded_buffer_minimal,
-        "910228b4d9dee0deaddaee970100440aa64d93a44dc9b62d8914254a",
+        "91025eaceda7949ca8df87c50100084b1469cbb664d9162d59b62d59966d932629d93429ca1469d33649d2b66c4b944402",
     )
 }

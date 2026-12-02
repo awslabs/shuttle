@@ -384,6 +384,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     // a scheduling point for scheduling completeness. For *external* futures, this is a non-issue because they
     // should use other Shuttle primitives inside of `poll` if polling can affect other threads.
     loop {
+        ExecutionState::with(|state| state.current_mut().start_poll());
         match future.as_mut().poll(cx) {
             Poll::Ready(result) => break result,
             Poll::Pending => {
