@@ -1,0 +1,39 @@
+# An example `shuttle.toml`, which sets every key Shuttle reads. Put it in the package root, or
+# point `SHUTTLE_CONFIG_FILE` at it. Every key is optional: one that isn't set keeps its value
+# from code. A `SHUTTLE_<KEY>` environment variable overrides the key of the same name here.
+
+# ---- The runner (`Config`) ----
+stack_size = 2097152                    # bytes per task stack (default 2 MiB)
+failure_persistence = "file:traces"     # "none" | "print" | "file" | "file:<dir>"
+# trace_dir = "traces"                  # the same as failure_persistence = "file:<dir>"
+max_steps = "continue:100000"           # a number to fail after, "continue:<n>", or "none"
+timeout_secs = 30                       # run as many iterations as fit in 30 seconds
+silence_warnings = true
+record_steps_in_span = false
+immediately_return_on_panic = false
+continuation_function_behavior = "leak" # "leak" | "drop"
+
+# ---- Choosing and configuring the scheduler and the time model ----
+scheduler = "pct"               # default (URW) | urw | random | pct | dfs | round_robin | portfolio
+iterations = 1000               # replaces the count in code (ignored when timeout_secs is set)
+pct_max_depth = 4               # replaces the PCT depth in code
+random_seed = 12345             # seeds above i64::MAX must be quoted: "18446744073709551615"
+time_model = "constant_stepped" # default | frozen | constant_stepped
+# trace_file = "traces/schedule000.txt" # replay this schedule instead of exploring
+
+# ---- Other ----
+capture_backtrace = false
+annotation_file = "annotated.json"
+# always_persist_seed = "last_seed.txt"
+hide_trace = false              # shuttle-tokio: discard tracing output
+interval_ticks = 100            # shuttle-tokio: the most ticks each `Interval` produces
+
+# ---- Arguments for `Scheduler::build` and `TimeModel::build` ----
+# These tables come last: in TOML, every key after a `[table]` header belongs to that table.
+
+[scheduler_args]
+allow_random_data = true        # read by `DfsScheduler::build`
+newest_first = true             # for a custom scheduler: `config.scheduler_arg::<bool>("newest_first")`
+
+[time_model_args]
+step_secs = 0.001               # the clock step of the constant_stepped time model

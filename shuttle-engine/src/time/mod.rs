@@ -17,6 +17,7 @@ use std::pin::Pin;
 
 use std::task::{Context, Poll, Waker};
 
+use crate::config::ShuttleConfig;
 use crate::runtime::execution::ExecutionState;
 
 use crate::runtime::thread;
@@ -96,6 +97,19 @@ pub trait TimeModel: std::fmt::Debug {
     #[doc(hidden)]
     fn sleep_is_a_scheduling_point(&self) -> bool {
         false
+    }
+    /// Build this time model from the global configuration, as
+    /// [`Scheduler::build`](crate::scheduler::Scheduler::build) builds a scheduler. Settings that no field
+    /// of `ShuttleConfig` covers can be read with [`ShuttleConfig::time_model_arg`].
+    ///
+    /// # Panics
+    ///
+    /// The default implementation panics, for time models that can't be built from a configuration.
+    fn build(_config: &ShuttleConfig) -> Self
+    where
+        Self: Sized,
+    {
+        panic!("{} can't be built from a ShuttleConfig", std::any::type_name::<Self>())
     }
 }
 

@@ -1,6 +1,7 @@
 use std::task::{Poll, Waker};
 
 use super::{constant_stepped::ConstantSteppedTimeModel, Duration, Instant, TimeModel};
+use crate::config::ShuttleConfig;
 
 /// A time model where time does not advance unless forced: the clock only moves on `shuttle::time::advance`, or to the
 /// next timer's deadline when no task can run. A sleeping thread or future can't run until then, so this model is
@@ -27,6 +28,10 @@ impl Default for FrozenTimeModel {
 }
 
 impl TimeModel for FrozenTimeModel {
+    fn build(_config: &ShuttleConfig) -> Self {
+        Self::new()
+    }
+
     fn pause(&mut self) {
         self.inner.pause();
     }

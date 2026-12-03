@@ -1,5 +1,6 @@
 use shuttle_engine::runtime::task::{Task, TaskId, DEFAULT_INLINE_TASKS};
 use shuttle_engine::scheduler::{Schedule, Scheduler};
+use shuttle_engine::ShuttleConfig;
 use smallvec::SmallVec;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +38,10 @@ impl<S: Scheduler> UncontrolledNondeterminismCheckScheduler<S> {
 }
 
 impl<S: Scheduler> Scheduler for UncontrolledNondeterminismCheckScheduler<S> {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::new(S::build(config))
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         // Dummy schedule. We do this instead of doing `self.scheduler.new_execution`
         // as that would cause the schedule to be ran half as many times as intended.

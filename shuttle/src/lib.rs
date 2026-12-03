@@ -155,27 +155,19 @@
 //! Shuttle tests need to choose a *scheduler* to use to direct the execution. The scheduler
 //! determines the order in which threads are scheduled. Different scheduling policies can increase
 //! the probability of detecting certain classes of bugs (e.g., race conditions), but at the cost of
-//! needing to test more executions.
+//! needing to test more executions.  Shuttle has a number of built-in schedulers, which implement the
+//! [`Scheduler`](crate::scheduler::Scheduler) trait.
 //!
-//! Shuttle has a number of built-in schedulers, which implement the
-//! [`Scheduler`](crate::scheduler::Scheduler) trait. They are most easily accessed via convenience
-//! methods:
-//! - [`check_random`] runs a test using a random scheduler for a chosen number of executions.
-//! - [`check_pct`] runs a test using the [Probabilistic Concurrency Testing][pct] (PCT) algorithm.
-//!   PCT bounds the number of preemptions a test explores; empirically, most concurrency bugs can
-//!   be detected with very few preemptions, and so PCT increases the probability of finding such
-//!   bugs. The PCT scheduler can be configured with a "bug depth" (the number of preemptions) and a
-//!   number of executions.
-//! - [`check_dfs`] runs a test with an *exhaustive* scheduler using depth-first search. Exhaustive
-//!   testing is intractable for all but the very simplest programs, and so using this scheduler is
-//!   not recommended, but it can be useful to thoroughly test small concurrency primitives. The DFS
-//!   scheduler can be configured with a bound on the depth of schedules to explore.
+//! They are most easily accessed via convenience methods [`check`] and [`check_with_seed`].
+//! These methods use Shuttle's default scheduler with no additional configuration, but that scheduler
+//! can be overriden with Shuttle's global config (see [`ShuttleConfig`]). These methods reads `SHUTTLE_*`
+//! environment variables and a `shuttle.toml` file, so different Shuttle schedulers can be swapped out
+//! without a code change.
 //!
-//! When these convenience methods do not provide enough control, Shuttle provides a [`Runner`]
-//! object for executing a test. A runner is constructed from a chosen [scheduler], and
-//! then invoked with the [`Runner::run`] method. Shuttle also provides a [`PortfolioRunner`] object
-//! for running multiple schedulers, using parallelism to increase the number of test executions
-//! explored.
+//! Alternatively, Shuttle provides a public [`Runner`] object for executing a test. A runner is constructed
+//! from a chosen [scheduler], and then invoked with the [`Runner::run`] method. Shuttle also provides
+//! a [`PortfolioRunner`] object for running multiple schedulers, using parallelism to increase the number
+//! of test executions explored.
 //!
 //! [Loom]: https://github.com/tokio-rs/loom
 //! [pct]: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/asplos277-pct.pdf
@@ -199,8 +191,8 @@ pub(crate) use shuttle_engine::runtime;
 
 // Re-export public types from shuttle-engine
 pub use shuttle_engine::{
-    Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, PortfolioRunner, Runner,
-    UngracefulShutdownConfig,
+    config, Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, PortfolioRunner, Runner, SchedulerKind,
+    ShuttleConfig, TimeModelKind, UngracefulShutdownConfig,
 };
 
 // Re-export constants
@@ -212,8 +204,11 @@ pub(crate) use shuttle_engine::silence_warnings;
 // Re-export check/replay functions from shuttle-schedulers
 pub use shuttle_schedulers::{
     check, check_dfs, check_pct, check_random, check_random_with_seed, check_uncontrolled_nondeterminism, check_urw,
-    replay, replay_from_file, replay_from_file_with_time_model, replay_with_time_model,
+    check_with_seed, replay, replay_from_file, replay_from_file_with_time_model, replay_with_time_model,
 };
+
+#[doc(hidden)]
+pub use shuttle_schedulers::check_with_config;
 
 #[cfg(feature = "annotation")]
 pub use shuttle_schedulers::annotate_replay;

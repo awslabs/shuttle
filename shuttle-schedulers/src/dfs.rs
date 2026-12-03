@@ -2,6 +2,7 @@ use shuttle_engine::runtime::task::{Task, TaskId};
 use shuttle_engine::scheduler::data::fixed::FixedDataSource;
 use shuttle_engine::scheduler::data::DataSource;
 use shuttle_engine::scheduler::{Schedule, Scheduler};
+use shuttle_engine::ShuttleConfig;
 
 const DFS_RANDOM_SEED: u64 = 0x12345678;
 
@@ -48,6 +49,13 @@ impl DfsScheduler {
 }
 
 impl Scheduler for DfsScheduler {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::new(
+            config.iterations,
+            config.scheduler_arg("allow_random_data").unwrap_or(false),
+        )
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         if self.max_iterations.map(|mi| self.iterations >= mi).unwrap_or(false) {
             return None;
