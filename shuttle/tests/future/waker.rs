@@ -205,3 +205,65 @@ fn wake_before_poll_is_consumed_by_block_on() {
         None,
     );
 }
+
+// A future that registers its waker, checks a flag, and then takes two blocking locks. Each
+// `lock` runs a `block_on` inside this poll. A wake that arrives during the poll, before or
+// between the locks, must still cause another poll after this one returns `Pending`.
+struct NestedLocks {
+    ready: std::sync::atomic::AtomicBool,
+    waker: Mutex<Option<Waker>>,
+    lock1: Mutex<()>,
+    lock2: Mutex<()>,
+}
+
+impl NestedLocks {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: std::sync::atomic::AtomicBool::new(false),
+            waker: Mutex::new(None),
+            lock1: Mutex::new(()),
+            lock2: Mutex::new(()),
+        })
+    }
+
+    fn waiter(self: &Arc<Self>) -> impl Future<Output = ()> {
+        let shared = Arc::clone(self);
+        poll_fn(move |cx| {
+            *shared.waker.lock().unwrap() = Some(cx.waker().clone());
+            let ready = shared.ready.load(Ordering::SeqCst);
+            drop(shared.lock1.lock().unwrap());
+            drop(shared.lock2.lock().unwrap());
+            if ready {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+
+    fn notify(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+}
+
+#[test]
+fn wake_during_poll_survives_nested_block_on() {
+    check_dfs(
+        || {
+            let shared = NestedLocks::new();
+            let notifier = {
+                let shared = Arc::clone(&shared);
+                future::spawn(async move { shared.notify() })
+            };
+            let waiter = future::spawn(shared.waiter());
+            future::block_on(async {
+                notifier.await.unwrap();
+                waiter.await.unwrap();
+            });
+        },
+        None,
+    );
+}

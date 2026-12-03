@@ -345,6 +345,10 @@ pub struct Task {
     // Remember whether the waker was invoked while we were running
     woken: bool,
 
+    // How many polls of this task are running. A `block_on` inside a poll, such as a blocking
+    // `Mutex::lock`, adds one.
+    poll_depth: usize,
+
     name: Option<String>,
 
     local_storage: StorageMap,
@@ -420,6 +424,7 @@ impl Task {
             clock,
             waiter: None,
             woken: false,
+            poll_depth: 0,
             detached: false,
             park_state: ParkState::default(),
             name,
@@ -497,10 +502,17 @@ impl Task {
                 let cx = &mut Context::from_waker(&waker);
                 loop {
                     ExecutionState::with(|state| state.current_mut().start_poll());
-                    if poll_in_place(&slot, cx).is_ready() {
+                    let ready = poll_in_place(&slot, cx).is_ready();
+                    ExecutionState::with(|state| {
+                        let task = state.current_mut();
+                        task.end_poll();
+                        if !ready {
+                            task.sleep_unless_woken();
+                        }
+                    });
+                    if ready {
                         break;
                     }
-                    ExecutionState::with(|state| state.current_mut().sleep_unless_woken());
                     if thread::switch_between_polls() {
                         // Execution teardown cancelled the task (see `ExecutionState::tear_down`).
                         // Drop the future here, on the task's own stack, and then the task's
@@ -703,9 +715,21 @@ impl Task {
 
     /// Forget any wake from before this poll, because the poll consumes it, as tokio's does. Then
     /// `sleep_unless_woken` sees only a wake that arrived during the poll. Call this right before
-    /// each poll.
+    /// each poll, and `end_poll` right after it.
+    ///
+    /// Only the outermost poll forgets the wake. A `block_on` inside a poll, such as a blocking
+    /// `Mutex::lock`, must not forget a wake that arrived earlier in the outer poll, because the
+    /// outer future then needs another poll.
     pub fn start_poll(&mut self) {
-        self.woken = false;
+        if self.poll_depth == 0 {
+            self.woken = false;
+        }
+        self.poll_depth += 1;
+    }
+
+    /// End a poll that `start_poll` started.
+    pub fn end_poll(&mut self) {
+        self.poll_depth -= 1;
     }
 
     /// Remember that our waker has been called, and so we should not block the next time the

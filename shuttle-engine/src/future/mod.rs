@@ -14,7 +14,9 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 
     loop {
         ExecutionState::with(|state| state.current_mut().start_poll());
-        match future.as_mut().poll(cx) {
+        let polled = future.as_mut().poll(cx);
+        ExecutionState::with(|state| state.current_mut().end_poll());
+        match polled {
             Poll::Ready(result) => break result,
             Poll::Pending => {
                 ExecutionState::with(|state| state.current_mut().sleep_unless_woken());
