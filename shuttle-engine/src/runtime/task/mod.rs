@@ -29,7 +29,7 @@ use tracing::{error_span, event, field, Level, Span};
 pub mod clock;
 pub mod labels;
 pub mod waker;
-use waker::make_waker;
+use waker::{make_nested_waker, make_waker};
 
 // A note on terminology: we have competing notions of threads floating around. Here's the
 // convention for disambiguating them:
@@ -345,9 +345,15 @@ pub struct Task {
     // Remember whether the waker was invoked while we were running
     woken: bool,
 
-    // How many polls of this task are running. A `block_on` inside a poll, such as a blocking
-    // `Mutex::lock`, adds one.
-    poll_depth: usize,
+    // Whether the task's outermost poll loop is polling its future (see `PollLoop`).
+    polling: bool,
+
+    // The `block_on`s that run inside a poll of this task, innermost last, with their wakes (see
+    // `enter_block_on`).
+    nested_polls: Vec<NestedPoll>,
+
+    // The id that the next `block_on` inside a poll of this task gets.
+    next_nested_poll: NestedPollId,
 
     name: Option<String>,
 
@@ -424,7 +430,9 @@ impl Task {
             clock,
             waiter: None,
             woken: false,
-            poll_depth: 0,
+            polling: false,
+            nested_polls: Vec::new(),
+            next_nested_poll: NestedPollId(0),
             detached: false,
             park_state: ParkState::default(),
             name,
@@ -501,15 +509,9 @@ impl Task {
                 let waker = ExecutionState::with(|state| state.current_mut().waker());
                 let cx = &mut Context::from_waker(&waker);
                 loop {
-                    ExecutionState::with(|state| state.current_mut().start_poll());
+                    ExecutionState::with(|state| state.current_mut().start_poll_in(PollLoop::Outermost));
                     let ready = poll_in_place(&slot, cx).is_ready();
-                    ExecutionState::with(|state| {
-                        let task = state.current_mut();
-                        task.end_poll();
-                        if !ready {
-                            task.sleep_unless_woken();
-                        }
-                    });
+                    ExecutionState::with(|state| state.current_mut().end_poll_in(PollLoop::Outermost, !ready));
                     if ready {
                         break;
                     }
@@ -715,28 +717,108 @@ impl Task {
 
     /// Forget any wake from before this poll, because the poll consumes it, as tokio's does. Then
     /// `sleep_unless_woken` sees only a wake that arrived during the poll. Call this right before
-    /// each poll, and `end_poll` right after it.
-    ///
-    /// Only the outermost poll forgets the wake. A `block_on` inside a poll, such as a blocking
-    /// `Mutex::lock`, must not forget a wake that arrived earlier in the outer poll, because the
-    /// outer future then needs another poll.
+    /// each poll of the task's outermost poll loop (see `PollLoop`).
     pub fn start_poll(&mut self) {
-        if self.poll_depth == 0 {
-            self.woken = false;
-        }
-        self.poll_depth += 1;
+        self.woken = false;
     }
 
-    /// End a poll that `start_poll` started.
-    pub fn end_poll(&mut self) {
-        self.poll_depth -= 1;
+    /// Start a `block_on` on this task, which must be the current task, and return its poll loop.
+    ///
+    /// A `block_on` that starts while the task polls a future runs inside that poll, as the one of
+    /// a blocking `Mutex::lock` inside a poll does. It gets a waker and a wake of its own, as a
+    /// real executor's `block_on` does. In tokio, such a `block_on` blocks the thread, and the
+    /// task's waker plays no part in it. So a wake of the future that the task polls doesn't end
+    /// the `block_on`'s wait, and the wake that ends the wait doesn't make the task poll that
+    /// future again. That poll would hide a lost wakeup of the future.
+    pub(crate) fn enter_block_on(&mut self) -> PollLoop {
+        if !self.polling {
+            return PollLoop::Outermost;
+        }
+        let id = self.next_nested_poll;
+        self.next_nested_poll = NestedPollId(id.0 + 1);
+        self.nested_polls.push(NestedPoll { id, woken: false });
+        PollLoop::Nested(id)
+    }
+
+    /// End a `block_on` that `enter_block_on` started, also when one of its polls panicked.
+    pub(crate) fn exit_block_on(&mut self, poll_loop: PollLoop) {
+        match poll_loop {
+            PollLoop::Outermost => self.polling = false,
+            PollLoop::Nested(id) => {
+                // Remove the `block_on`, and any inside it that a panic didn't end. Don't panic
+                // here: this runs while a panic unwinds.
+                if let Some(index) = self.nested_polls.iter().rposition(|nested| nested.id == id) {
+                    self.nested_polls.truncate(index);
+                }
+            }
+        }
+    }
+
+    /// The waker for the polls of `poll_loop`. The outermost loop's is the task's waker.
+    pub(crate) fn poll_loop_waker(&self, poll_loop: PollLoop) -> Waker {
+        match poll_loop {
+            PollLoop::Outermost => self.waker(),
+            PollLoop::Nested(id) => make_nested_waker(self.id, id),
+        }
+    }
+
+    /// Start a poll of `poll_loop`, and forget the loop's wake from before the poll (see
+    /// `start_poll`). Call this right before each poll, and `end_poll_in` right after it.
+    pub(crate) fn start_poll_in(&mut self, poll_loop: PollLoop) {
+        match poll_loop {
+            PollLoop::Outermost => {
+                self.start_poll();
+                self.polling = true;
+            }
+            PollLoop::Nested(id) => self.nested_poll_mut(id).woken = false,
+        }
+    }
+
+    /// End a poll of `poll_loop`. If the poll returned `Pending`, put the task to sleep, unless the
+    /// loop's waker was invoked during the poll.
+    pub(crate) fn end_poll_in(&mut self, poll_loop: PollLoop, pending: bool) {
+        match poll_loop {
+            PollLoop::Outermost => {
+                self.polling = false;
+                if pending {
+                    self.sleep_unless_woken();
+                }
+            }
+            PollLoop::Nested(id) => {
+                if pending && !std::mem::replace(&mut self.nested_poll_mut(id).woken, false) {
+                    self.sleep();
+                }
+            }
+        }
+    }
+
+    fn nested_poll_mut(&mut self, id: NestedPollId) -> &mut NestedPoll {
+        self.nested_polls
+            .iter_mut()
+            .rev()
+            .find(|nested| nested.id == id)
+            .expect("a `block_on` polls only until it returns")
     }
 
     /// Remember that our waker has been called, and so we should not block the next time the
-    /// executor tries to put us to sleep.
+    /// executor tries to put us to sleep. A task that sleeps in a `block_on` inside a poll stays
+    /// asleep, because only that `block_on`'s waker ends the wait (see `enter_block_on`).
     pub(super) fn wake(&mut self) {
         self.woken = true;
-        if self.state == TaskState::Sleeping {
+        if self.state == TaskState::Sleeping && self.nested_polls.is_empty() {
+            self.unblock();
+        }
+    }
+
+    /// Like `wake`, for the waker of the `block_on` `id` inside a poll of this task. Does nothing
+    /// once that `block_on` has returned.
+    pub(super) fn wake_nested(&mut self, id: NestedPollId) {
+        let Some(index) = self.nested_polls.iter().rposition(|nested| nested.id == id) else {
+            return;
+        };
+        self.nested_polls[index].woken = true;
+        // The task can sleep only in its innermost `block_on`.
+        if self.state == TaskState::Sleeping && index + 1 == self.nested_polls.len() {
             self.unblock();
         }
     }
@@ -907,6 +989,28 @@ pub enum TaskState {
     Sleeping,
     /// Task has finished
     Finished,
+}
+
+/// A loop that polls a future on a task, with its own waker and wake (see `Task::enter_block_on`).
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub(crate) enum PollLoop {
+    /// The task's own loop: the loop of a future task, or a `block_on` that runs outside any poll,
+    /// as on a thread. Its waker is the task's waker.
+    Outermost,
+    /// A `block_on` that runs inside a poll of the task.
+    Nested(NestedPollId),
+}
+
+/// Names a `block_on` that runs inside a poll of a task, among all the ones that run on the task.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub(crate) struct NestedPollId(usize);
+
+/// A `block_on` that runs inside a poll of a task, and whether its waker was invoked since its
+/// last poll started.
+#[derive(Debug)]
+struct NestedPoll {
+    id: NestedPollId,
+    woken: bool,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]

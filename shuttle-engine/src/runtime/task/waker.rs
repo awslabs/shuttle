@@ -1,6 +1,7 @@
 use crate::runtime::execution::ExecutionState;
-use crate::runtime::task::TaskId;
-use std::task::{RawWaker, RawWakerVTable, Waker};
+use crate::runtime::task::{NestedPollId, Task, TaskId};
+use std::sync::Arc;
+use std::task::{RawWaker, RawWakerVTable, Wake, Waker};
 
 // Safety: the `RawWaker` interface is unsafe because it requires manually enforcing resource
 // management contracts on each method in the vtable:
@@ -20,13 +21,29 @@ pub fn make_waker(task_id: TaskId) -> Waker {
     unsafe { Waker::from_raw(RawWaker::new(data, &RAW_WAKER_VTABLE)) }
 }
 
-unsafe fn raw_waker_clone(data: *const ()) -> RawWaker {
-    // No resources associated with our wakers, so just duplicate the pointer
-    RawWaker::new(data, &RAW_WAKER_VTABLE)
+/// Create the `Waker` of the `block_on` `id` that runs inside a poll of the task `task_id` (see
+/// `Task::enter_block_on`). It wakes only that `block_on`, and only until it returns.
+pub(super) fn make_nested_waker(task_id: TaskId, id: NestedPollId) -> Waker {
+    Waker::from(Arc::new(NestedWaker { task_id, id }))
 }
 
-unsafe fn raw_waker_wake(data: *const ()) {
-    let task_id = TaskId::from(data as usize);
+struct NestedWaker {
+    task_id: TaskId,
+    id: NestedPollId,
+}
+
+impl Wake for NestedWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        with_waiter(self.task_id, |waiter| waiter.wake_nested(self.id));
+    }
+}
+
+/// Run `f` on the task `task_id` that a waker wakes, unless the waker can no longer wake it.
+fn with_waiter(task_id: TaskId, f: impl FnOnce(&mut Task)) {
     ExecutionState::with(|state| {
         // While execution teardown tears a task down, it is the current task, so the execution
         // isn't finished, and wakers work (see `ExecutionState::tear_down`).
@@ -43,8 +60,17 @@ unsafe fn raw_waker_wake(data: *const ()) {
             return;
         }
 
-        waiter.wake();
+        f(waiter);
     });
+}
+
+unsafe fn raw_waker_clone(data: *const ()) -> RawWaker {
+    // No resources associated with our wakers, so just duplicate the pointer
+    RawWaker::new(data, &RAW_WAKER_VTABLE)
+}
+
+unsafe fn raw_waker_wake(data: *const ()) {
+    with_waiter(TaskId::from(data as usize), Task::wake);
 }
 
 unsafe fn raw_waker_wake_by_ref(data: *const ()) {
