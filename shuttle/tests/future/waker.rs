@@ -534,3 +534,37 @@ fn caught_panic_in_nested_block_on_leaves_task_wakeable() {
         None,
     );
 }
+
+// Runs a future task whose first poll calls `call`, and then returns `Pending` without registering
+// its waker. Tokio never polls such a task again, so Shuttle must report a deadlock.
+fn pending_after_first_poll_that_calls(call: fn()) {
+    check_dfs(
+        move || {
+            let mut polled = false;
+            let waiter = future::spawn(poll_fn(move |_cx| {
+                if polled {
+                    return Poll::Ready(());
+                }
+                polled = true;
+                call();
+                Poll::Pending
+            }));
+            future::block_on(waiter).unwrap();
+        },
+        None,
+    );
+}
+
+// In tokio, `std::thread::yield_now` doesn't wake the task that calls it.
+#[test]
+#[should_panic(expected = "deadlock")]
+fn yield_now_in_poll_does_not_poll_again() {
+    pending_after_first_poll_that_calls(thread::yield_now);
+}
+
+// Nor does `std::hint::spin_loop`, which a spin lock in a poll calls.
+#[test]
+#[should_panic(expected = "deadlock")]
+fn spin_loop_in_poll_does_not_poll_again() {
+    pending_after_first_poll_that_calls(shuttle::hint::spin_loop);
+}

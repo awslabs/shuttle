@@ -168,3 +168,29 @@ fn trigger_does_not_outlive_its_execution() {
         2,
     );
 }
+
+// A task awaits a `sleep` that has elapsed, and then a future that returns `Pending` once without
+// registering its waker. Nothing wakes the task after the sleep, so tokio never polls it again, and
+// Shuttle must report a deadlock.
+#[test]
+#[should_panic(expected = "deadlock")]
+fn elapsed_sleep_in_poll_does_not_poll_again() {
+    shuttle::check_dfs(
+        || {
+            let waiter = shuttle::future::spawn(async {
+                sleep(Duration::ZERO).await;
+                let mut polled = false;
+                futures::future::poll_fn(|_cx| {
+                    if std::mem::replace(&mut polled, true) {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            });
+            shuttle::future::block_on(waiter).unwrap();
+        },
+        None,
+    );
+}
