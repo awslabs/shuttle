@@ -36,6 +36,10 @@ parking_lot = { package = "shuttle-parking_lot", version = "0.12" }
 
 Note that depending on `shuttle-enabler` will cause all crates in `shuttle-enabler` to be compiled when the `shuttle` flag is enabled. Note also that this relies on your dependency on a wrapper and `shuttle-enabler`'s dependency on it resolving to semver-compatible versions; if they do not, Cargo builds two separate copies and only `shuttle-enabler`'s gets the `shuttle` feature, leaving your code on the real implementation. See [shuttle_enabler/README.md](shuttle_enabler/README.md) for details.
 
+## Keeping std primitives out
+
+A `std` primitive left in the code still compiles and runs under Shuttle, but Shuttle can't see it. [backdoor](backdoor) has a `clippy.toml` that rejects the `std` paths in a clippy pass with the `shuttle` feature, and the `shuttle-backdoor` crate for the deliberate exceptions.
+
 ## A note on versioning
 
 The wrappers use minimal version constraints for the crates they wrap:
