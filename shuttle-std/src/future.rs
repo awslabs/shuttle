@@ -373,26 +373,8 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     // add its size to the task's stack. `unknown_lints` is for Clippy before 1.101, which doesn't
     // have this lint.
     #[allow(unknown_lints, clippy::unnecessary_box_pin)]
-    let mut future = Box::pin(future);
-    let waker = ExecutionState::with(|state| state.current_mut().waker());
-    let cx = &mut Context::from_waker(&waker);
-
-    // Note: we only switch on poll pending, since this blocks the current task. This means that *internal*
-    // Shuttle futures which do not use other Shuttle primitives such as `batch_semaphore::Acquire` must
-    // have a scheduling point prior to first poll if that poll will be successful and can affect other tasks.
-    // For example, an uncontested acquire makes other threads block or fail try-acquires, so there must be
-    // a scheduling point for scheduling completeness. For *external* futures, this is a non-issue because they
-    // should use other Shuttle primitives inside of `poll` if polling can affect other threads.
-    loop {
-        ExecutionState::with(|state| state.current_mut().start_poll());
-        match future.as_mut().poll(cx) {
-            Poll::Ready(result) => break result,
-            Poll::Pending => {
-                ExecutionState::with(|state| state.current_mut().sleep_unless_woken());
-                thread::switch();
-            }
-        }
-    }
+    let future = Box::pin(future);
+    shuttle_engine::future::block_on(future)
 }
 
 /// Yields execution back to the scheduler.

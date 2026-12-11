@@ -3,9 +3,10 @@ use crate::runtime::thread;
 use std::marker::PhantomData;
 
 /// Cooperatively gives up a timeslice to the Shuttle scheduler.
+///
+/// Like [`std::thread::yield_now`], this doesn't wake the current task. So a future that calls it
+/// in its poll gets polled again only when something wakes the future.
 pub fn yield_now() {
-    let waker = ExecutionState::with(|state| state.current().waker());
-    waker.wake_by_ref();
     ExecutionState::request_yield();
     thread::switch();
 }

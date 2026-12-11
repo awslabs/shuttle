@@ -425,3 +425,29 @@ fn receiver_dropped_during_caught_panic_closes_the_channel() {
         None,
     );
 }
+
+/// A task's first poll sends on a oneshot channel, and then returns `Pending` without registering
+/// its waker. The send wakes only the receiver, so tokio never polls the task again, and Shuttle
+/// must report a deadlock.
+#[test]
+#[should_panic(expected = "deadlock")]
+fn send_in_poll_does_not_poll_again() {
+    check_dfs(
+        || {
+            let (tx, rx) = oneshot::channel::<()>();
+            let mut tx = Some(tx);
+            let waiter = future::spawn(futures::future::poll_fn(move |_cx| match tx.take() {
+                Some(tx) => {
+                    let _ = tx.send(());
+                    std::task::Poll::Pending
+                }
+                None => std::task::Poll::Ready(()),
+            }));
+            future::block_on(async move {
+                let _ = rx.await;
+                waiter.await.unwrap();
+            });
+        },
+        None,
+    );
+}

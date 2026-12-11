@@ -394,11 +394,11 @@ impl<T> JoinHandle<T> {
 ///
 /// Some Shuttle schedulers use this as a hint to deprioritize the current thread in order for other
 /// threads to make progress (e.g., in a spin loop).
+///
+/// Like [`std::thread::yield_now`], this doesn't wake the current task. So a future that calls it
+/// in its poll gets polled again only when something wakes the future.
 pub fn yield_now() {
-    let waker = ExecutionState::with(|state| state.current().waker());
-    waker.wake_by_ref();
-    ExecutionState::request_yield();
-    thread::switch();
+    shuttle_engine::thread_support::yield_now();
 }
 
 /// Puts the current thread to sleep for at least the specified amount of time.
