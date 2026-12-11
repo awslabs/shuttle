@@ -1,3 +1,15 @@
+# 0.9.12 (December 11, 2026)
+
+* Fix the false deadlocks of 0.9.11 when a poll takes a blocking lock. Since #478, a task's wake is consumed when its poll starts. 0.9.11 also consumed it when the poll of a `block_on` inside another poll started, and every blocking `Mutex::lock` and `RwLock` acquire inside a poll is such a `block_on`. So when a wake reached a task during a poll, and the poll then took a blocking lock, the lock's `block_on` consumed the wake. The outer poll returned `Pending`, the task slept, and Shuttle reported a deadlock that tokio can't have. Now only the task's outermost poll consumes its wake. (#481)
+
+* A `block_on` that runs inside a poll, such as the one of a blocking `Mutex::lock` or `RwLock` acquire, now has a waker and a wake of its own, as a real executor's `block_on` does. Before, it shared the task's waker. So a wake of the outer future made Shuttle poll the `block_on`'s future again, also when nothing woke that future. shuttle-std's `block_on` now calls shuttle-engine's, so it gets the same change. (#481)
+
+* `thread::yield_now` and `hint::spin_loop` no longer wake the current task, as in std. Before, a future that called one of them in its poll was polled again after it returned `Pending`, also when nothing woke it. The tokio wrapper's oneshot `send` and an elapsed `Sleep` call `yield_now`. (#481)
+
+  The extra polls that the last two changes remove hid lost wakeups like the one of #477. Tokio never polls such a future again, so a test that passed only because of an extra poll now fails with a deadlock. Schedules that were recorded with an earlier version can fail to replay.
+
+* Publish `shuttle` 0.9.12, `shuttle-engine` 0.1.10 and `shuttle-std` 0.1.7. `shuttle-std` requires `shuttle-engine` 0.1.10, because its `block_on` and `yield_now` now call the engine's. `shuttle` requires both. The other crates have only new tests since 0.9.11. Their published requirements on `shuttle` and `shuttle-engine` take the new versions, so they get the fixes without a new release.
+
 # 0.9.11 (December 1, 2026)
 
 * The default task stack is now 2 MiB, the stack of a thread from `std::thread::spawn` and of tokio's worker threads. It was 60 KiB, so a task that built a large value on its stack died with SIGSEGV and no panic message. The stack is reserved address space, and a task uses only the pages it touches. The shuttle-tokio test macro no longer sets its own 960 KiB. (#461)
