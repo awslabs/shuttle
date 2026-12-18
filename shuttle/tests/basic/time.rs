@@ -1162,6 +1162,24 @@ mod runner {
             assert_eq!(harness.runner.run(thread::yield_now), 1);
         }
     }
+
+    /// The clock moves at the scheduling points of async tasks too, not only at those of threads.
+    #[test]
+    fn async_tasks_move_the_clock() {
+        stepped().run(|| {
+            future::block_on(async {
+                let child = future::spawn(async {
+                    for _ in 0..10 {
+                        future::yield_now().await;
+                    }
+                });
+                let start = Instant::now();
+                child.await.unwrap();
+                // At least one step of 1ms at each of the child's ten scheduling points.
+                assert!(start.elapsed() >= Duration::from_millis(10), "{:?}", start.elapsed());
+            })
+        });
+    }
 }
 
 /// Failures found under a custom time model replay under the same model.

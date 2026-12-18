@@ -118,8 +118,18 @@ pub fn get_time_model() -> Rc<RefCell<dyn TimeModel>> {
 /// task is running: during cleanup, and while the scheduler wakes timers (whose wakers may reach a
 /// scheduling point).
 pub(crate) fn step_time_model() {
+    step_time_model_if(|_| true);
+}
+
+/// Like [`step_time_model`], between two polls of a future task. Under Shuttle's default time model, whose clock
+/// doesn't move at scheduling points, this does nothing, so that async workloads don't pay for the step there.
+pub(crate) fn step_time_model_between_polls() {
+    step_time_model_if(|state| state.time_model_steps_between_polls);
+}
+
+fn step_time_model_if(condition: impl FnOnce(&ExecutionState) -> bool) {
     let Some(time_model) = ExecutionState::with(|state| {
-        (!state.in_cleanup() && !state.firing_timers).then(|| Rc::clone(&state.time_model))
+        (condition(state) && !state.in_cleanup() && !state.firing_timers).then(|| Rc::clone(&state.time_model))
     }) else {
         return;
     };
