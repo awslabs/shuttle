@@ -309,3 +309,21 @@ fn replay_causality_with_random() {
     let output = result.downcast::<&str>().unwrap();
     assert_eq!(*output, "expected panic");
 }
+
+/// Each `Runner` persists its failures where its own config says, even when an earlier `Runner` on the same thread
+/// persisted a failing schedule of the same length somewhere else.
+#[test]
+fn each_runner_persists_its_failures_to_its_own_directory() {
+    let fail = || {
+        thread::spawn(|| {});
+        panic!("fail");
+    };
+    for _ in 0..2 {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::new();
+        config.failure_persistence = FailurePersistence::File(Some(directory.path().to_path_buf()));
+        let result = panic::catch_unwind(|| Runner::new(RandomScheduler::new(1), config).run(fail));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+}
