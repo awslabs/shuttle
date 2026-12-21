@@ -18,6 +18,9 @@ struct TimerKey {
 #[derive(Debug)]
 pub(crate) struct Clock {
     model: Rc<RefCell<dyn TimeModel>>,
+    // What the model said about itself at the start of the execution (see `TimeModel`).
+    moves_at_scheduling_points: bool,
+    thread_sleep_is_a_yield: bool,
     now: Instant,
     timers: BTreeMap<TimerKey, Waker>,
     // The deadline of each registered timer, so that resetting or cancelling a timer also removes its old entry.
@@ -31,8 +34,17 @@ pub(crate) struct Clock {
 
 impl Clock {
     pub(crate) fn new(model: Rc<RefCell<dyn TimeModel>>) -> Self {
+        let (moves_at_scheduling_points, thread_sleep_is_a_yield) = {
+            let model = model.borrow();
+            (
+                model.clock_moves_at_scheduling_points(),
+                model.thread_sleep_is_a_yield(),
+            )
+        };
         Self {
             model,
+            moves_at_scheduling_points,
+            thread_sleep_is_a_yield,
             now: Instant(SIMULATED_EPOCH),
             timers: BTreeMap::new(),
             deadlines: HashMap::new(),
@@ -44,6 +56,11 @@ impl Clock {
 
     pub(crate) fn now(&self) -> Instant {
         self.now
+    }
+
+    /// Whether `thread::sleep` is a single scheduling point (see [`TimeModel::thread_sleep_is_a_yield`]).
+    pub(crate) fn thread_sleep_is_a_yield(&self) -> bool {
+        self.thread_sleep_is_a_yield
     }
 
     /// Whether the scheduler is waking timers, when no task is running.
@@ -112,6 +129,27 @@ pub(crate) fn move_clock(to: impl FnOnce(&Clock) -> Instant) {
     });
     for waker in expired {
         waker.wake();
+    }
+}
+
+/// At a scheduling point, moves the clock where the time model says, and wakes the timers that expire. Does nothing if
+/// the model's clock doesn't move at scheduling points, and while no task is running: during cleanup, and while the
+/// scheduler wakes timers (whose wakers may reach a scheduling point).
+pub(crate) fn step_clock() {
+    let Some((model, now, next_deadline)) = ExecutionState::with(|state| {
+        let clock = &state.clock;
+        if !clock.moves_at_scheduling_points || clock.firing || state.in_cleanup() {
+            return None;
+        }
+        Some((Rc::clone(&clock.model), clock.now, clock.next_deadline()))
+    }) else {
+        return;
+    };
+    // The model runs outside the execution state's borrow, so that it can call into Shuttle (e.g., to draw a random
+    // number).
+    let to = model.borrow_mut().step(now, next_deadline);
+    if to > now {
+        move_clock(|_| to);
     }
 }
 

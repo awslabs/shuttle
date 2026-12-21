@@ -1,9 +1,11 @@
 use shuttle::scheduler::{DfsScheduler, RandomScheduler};
+use shuttle::time::constant_stepped::ConstantSteppedTimeModel;
 use shuttle::time::{async_interval, async_sleep, async_timeout, Duration, Instant};
 use shuttle::{future, thread, Config, Runner};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use test_log::test;
+use tracing::trace;
 
 #[test]
 fn test_blocking_sleep() {
@@ -79,6 +81,194 @@ fn test_async_interval() {
             assert_eq!(second_tick.as_millis(), 10);
             assert_eq!(third_tick.as_millis(), 20);
         });
+    });
+}
+
+#[test]
+fn test_stepped_blocking_sleep() {
+    let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+    let scheduler = RandomScheduler::new(10);
+    let runner = Runner::new_with_time_model(scheduler, time_model, Config::new());
+    runner.run(|| {
+        let start = Instant::now();
+        thread::sleep(Duration::from_millis(50) + Duration::from_millis(50));
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_millis() == 100);
+    });
+}
+
+/// This test includes 3 scheduling points which should advance the global time:
+/// - 1 spawn and 1 yield on the main thread
+/// - 1 yield on the child thread
+///
+/// Thus with a stepped time, it should be possible for either side of the condition to be met:
+/// - True => both threads have executed (3 events * time_step)
+/// - False => only the main thread has executed (2 events * time_step)
+#[test]
+fn test_stepped_elapsed_time() {
+    let less_than_count = Arc::new(AtomicUsize::new(0));
+    let greater_than_count = Arc::new(AtomicUsize::new(0));
+
+    let time_step = Duration::from_micros(10);
+
+    let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+    let scheduler = DfsScheduler::new(None, false);
+    let runner = Runner::new_with_time_model(scheduler, time_model, Config::new());
+
+    let less_count_inner = less_than_count.clone();
+    let greater_count_inner = greater_than_count.clone();
+
+    runner.run(move || {
+        let start = Instant::now();
+        thread::spawn(|| {
+            thread::yield_now();
+        });
+        thread::yield_now();
+        let elapsed = start.elapsed();
+        trace!("elapsed {:?}", elapsed);
+
+        if elapsed > 2 * time_step {
+            greater_count_inner.fetch_add(1, Ordering::SeqCst);
+        } else {
+            less_count_inner.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let less_count = less_than_count.load(Ordering::SeqCst);
+    let greater_count = greater_than_count.load(Ordering::SeqCst);
+
+    assert!(
+        less_count > 0,
+        "Expected some executions with elapsed <= {:?}, got {}",
+        time_step * 2,
+        less_count
+    );
+    assert!(
+        greater_count > 0,
+        "Expected some executions with elapsed > {:?}, got {}",
+        time_step * 2,
+        greater_count
+    );
+}
+
+#[test]
+fn test_stepped_async_sleep() {
+    let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+    let scheduler = RandomScheduler::new(10);
+    let runner = Runner::new_with_time_model(scheduler, time_model, Config::new());
+    runner.run(|| {
+        future::block_on(async {
+            let start = Instant::now();
+            async_sleep(Duration::from_millis(50)).await;
+            let elapsed = start.elapsed();
+            assert_eq!(elapsed.as_millis(), 50);
+        });
+    });
+}
+
+#[test]
+fn test_stepped_timeout_expired() {
+    let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+    let scheduler = RandomScheduler::new(10);
+    let runner = Runner::new_with_time_model(scheduler, time_model, Config::new());
+    runner.run(|| {
+        future::block_on(async {
+            let start = Instant::now();
+            let result = async_timeout(Duration::from_millis(50), async {
+                async_sleep(Duration::from_millis(100)).await;
+                42
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(start.elapsed().as_millis(), 50);
+        });
+    });
+}
+
+#[test]
+fn test_stepped_timeout_not_expired() {
+    let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+    let scheduler = RandomScheduler::new(10);
+    let runner = Runner::new_with_time_model(scheduler, time_model, Config::new());
+    runner.run(|| {
+        future::block_on(async {
+            let result = async_timeout(Duration::from_millis(50), async {
+                async_sleep(Duration::from_millis(20)).await;
+                42
+            })
+            .await;
+            assert_eq!(result.unwrap(), 42);
+        });
+    });
+}
+
+#[test]
+fn test_stepped_async_interval() {
+    let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+    let scheduler = RandomScheduler::new(10);
+    let runner = Runner::new_with_time_model(scheduler, time_model, Config::new());
+    runner.run(|| {
+        future::block_on(async {
+            let mut interval = async_interval(Duration::from_millis(10));
+            let start = Instant::now();
+            interval.tick().await;
+            let first_tick = start.elapsed();
+            interval.tick().await;
+            let second_tick = start.elapsed();
+            interval.tick().await;
+            let third_tick = start.elapsed();
+
+            assert_eq!(first_tick.as_millis(), 0);
+            assert_eq!(second_tick.as_millis(), 10);
+            assert_eq!(third_tick.as_millis(), 20);
+        });
+    });
+}
+
+/// Probabilistically force a switch for random schedulers [P(no switch) = 1/T^bound for T threads]
+/// Returns true if the condition ever holds while spinning.
+fn spin_switch_and_get_any<F>(condition: F) -> bool
+where
+    F: Fn() -> bool,
+{
+    let bound = 10000;
+    for _ in 0..bound {
+        thread::yield_now();
+        if condition() {
+            return true;
+        };
+    }
+    false
+}
+
+#[test]
+fn test_stepped_sleep_woken_by_thread_steps() {
+    let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_millis(10));
+    let scheduler = RandomScheduler::new(10);
+    let runner = Runner::new_with_time_model(scheduler, time_model, Config::new());
+
+    runner.run(|| {
+        let start = Instant::now();
+        let woken_at = Arc::new(std::sync::Mutex::new(None));
+        let sleep_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sleep_completed_clone = sleep_completed.clone();
+        let woken_at_clone = woken_at.clone();
+
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            *woken_at_clone.lock().unwrap() = Some(Instant::now());
+            sleep_completed_clone.store(true, Ordering::SeqCst);
+        });
+
+        // Take many steps to advance time and wake the sleeping thread. Only this thread takes steps while the other
+        // one sleeps, so it takes at least 10 of them, at 10ms each.
+        let yields = std::cell::Cell::new(0);
+        assert!(spin_switch_and_get_any(|| {
+            yields.set(yields.get() + 1);
+            sleep_completed.load(Ordering::SeqCst)
+        }));
+        assert!(yields.get() >= 10, "woke after {} yields", yields.get());
+        assert!(woken_at.lock().unwrap().unwrap() - start >= Duration::from_millis(100));
     });
 }
 
@@ -432,6 +622,7 @@ mod regressions {
 /// these tests use wakers that do.
 mod wakers {
     use super::*;
+    use shuttle::sync::atomic::AtomicBool;
     use shuttle::sync::mpsc::{sync_channel, SyncSender};
     use std::future::Future;
     use std::pin::{pin, Pin};
@@ -474,6 +665,45 @@ mod wakers {
             },
             10,
         );
+    }
+
+    #[test]
+    fn unpark_waker_woken_at_a_scheduling_step() {
+        let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+        Runner::new_with_time_model(RandomScheduler::new(10), time_model, Config::new()).run(|| {
+            let spinner = thread::spawn(|| {
+                for _ in 0..100 {
+                    thread::yield_now();
+                }
+            });
+            park_block_on(async_sleep(Duration::from_micros(50)));
+            spinner.join().unwrap();
+        });
+    }
+
+    /// Sets a Shuttle atomic, which is a scheduling point.
+    struct FlagWaker(AtomicBool);
+
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // `thread::sleep` blocks under the frozen model, so the timer fires from the run loop.
+    #[test]
+    fn atomic_flag_waker() {
+        let time_model = shuttle::time::frozen::FrozenTimeModel::new();
+        Runner::new_with_time_model(RandomScheduler::new(10), time_model, Config::new()).run(|| {
+            let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(flag.clone());
+            let mut cx = Context::from_waker(&waker);
+            let mut sleep = pin!(async_sleep(Duration::from_millis(1)));
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            thread::sleep(Duration::from_millis(2));
+            assert!(flag.0.load(Ordering::SeqCst));
+            assert!(sleep.as_mut().poll(&mut cx).is_ready());
+        });
     }
 
     type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -528,8 +758,12 @@ mod wakers {
 
     #[test]
     fn waker_reads_the_clock() {
-        {
-            let runner = Runner::new(RandomScheduler::new(10), Config::new());
+        for step in [std::time::Duration::ZERO, std::time::Duration::from_micros(10)] {
+            let runner = Runner::new_with_time_model(
+                RandomScheduler::new(10),
+                ConstantSteppedTimeModel::new(step),
+                Config::new(),
+            );
             runner.run(|| {
                 future::block_on(async {
                     let start = Instant::now();
@@ -553,9 +787,12 @@ mod wakers {
 mod advance {
     use super::*;
     use shuttle::sync::atomic::AtomicBool;
-    use shuttle::time::advance;
+    use shuttle::time::frozen::FrozenTimeModel;
+    use shuttle::time::{advance, TimeModel};
     use std::collections::HashSet;
+    use std::future::Future;
     use std::sync::Mutex as StdMutex;
+    use std::task::Waker;
     use test_log::test;
 
     // Other tasks can run between the caller's previous operation and the clock jump, as `advance` has its
@@ -578,6 +815,63 @@ mod advance {
         let seen = seen.lock().unwrap();
         assert!(seen.contains(&(true, Duration::ZERO)), "{seen:?}");
         assert!(seen.contains(&(true, Duration::from_secs(10))), "{seen:?}");
+    }
+
+    // A sleeper whose deadline `advance` passes is runnable right away, so another task can see its effects
+    // before the caller's next operation.
+    #[test]
+    fn wakes_the_timers_it_passes() {
+        let woke_first = Arc::new(AtomicUsize::new(0));
+        let woke_first_inner = woke_first.clone();
+        let runner = Runner::new_with_time_model(DfsScheduler::new(None, false), FrozenTimeModel::new(), Config::new());
+        runner.run(move || {
+            let flag = Arc::new(AtomicBool::new(false));
+            let child = {
+                let flag = flag.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(10));
+                    flag.store(true, Ordering::SeqCst);
+                })
+            };
+            advance(Duration::from_millis(20));
+            if flag.load(Ordering::SeqCst) {
+                woke_first_inner.fetch_add(1, Ordering::SeqCst);
+            }
+            child.join().unwrap();
+        });
+        assert!(woke_first.load(Ordering::SeqCst) > 0);
+    }
+
+    /// A model with a manual clock, which moves only on `advance` and when no task can run.
+    #[derive(Debug)]
+    struct ManualClock;
+
+    impl TimeModel for ManualClock {}
+
+    #[derive(Default)]
+    struct CountWake(AtomicUsize);
+
+    impl std::task::Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Shuttle fires the timers after every clock change, so a model doesn't have to.
+    #[test]
+    fn manual_clock_model_wakes_sleepers() {
+        let runner = Runner::new_with_time_model(RandomScheduler::new(10), ManualClock, Config::new());
+        runner.run(|| {
+            let counts = Arc::new(CountWake::default());
+            let waker = Waker::from(counts.clone());
+            let mut sleep = std::pin::pin!(async_sleep(Duration::from_millis(10)));
+            assert!(sleep
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending());
+            advance(Duration::from_millis(20));
+            assert_eq!(counts.0.load(Ordering::SeqCst), 1);
+        });
     }
 }
 
@@ -657,8 +951,13 @@ mod overflow {
 
     const THIRTY_YEARS: Duration = Duration::from_secs(86400 * 365 * 30);
 
+    /// Runs `f` under the default time model, and then under one that moves the clock at every scheduling point.
     fn run(iterations: usize, f: impl Fn() + Send + Sync + 'static) {
-        Runner::new(RandomScheduler::new(iterations), Config::new()).run(f);
+        let f = Arc::new(f);
+        let g = Arc::clone(&f);
+        Runner::new(RandomScheduler::new(iterations), Config::new()).run(move || g());
+        let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_micros(10));
+        Runner::new_with_time_model(RandomScheduler::new(iterations), time_model, Config::new()).run(move || f());
     }
 
     #[test]
@@ -876,6 +1175,189 @@ mod interval {
             },
             1,
         );
+    }
+}
+
+/// `Runner<S>` has one type parameter, whatever the time model.
+mod runner {
+    use super::*;
+    use test_log::test;
+
+    struct Harness {
+        runner: Runner<RandomScheduler>,
+    }
+
+    fn stepped() -> Runner<RandomScheduler> {
+        let time_model = ConstantSteppedTimeModel::new(std::time::Duration::from_millis(1));
+        Runner::new_with_time_model(RandomScheduler::new(1), time_model, Config::new())
+    }
+
+    #[test]
+    fn runners_with_different_time_models_have_the_same_type() {
+        for harness in [
+            Harness { runner: stepped() },
+            Harness {
+                runner: Runner::new(RandomScheduler::new(1), Config::new()),
+            },
+        ] {
+            assert_eq!(harness.runner.run(thread::yield_now), 1);
+        }
+    }
+
+    /// The clock moves at the scheduling points of async tasks too, not only at those of threads.
+    #[test]
+    fn async_tasks_move_the_clock() {
+        stepped().run(|| {
+            future::block_on(async {
+                let child = future::spawn(async {
+                    for _ in 0..10 {
+                        future::yield_now().await;
+                    }
+                });
+                let start = Instant::now();
+                child.await.unwrap();
+                // At least one step of 1ms at each of the child's ten scheduling points.
+                assert!(start.elapsed() >= Duration::from_millis(10), "{:?}", start.elapsed());
+            })
+        });
+    }
+}
+
+/// Failures found under a custom time model replay under the same model.
+mod replay {
+    use super::*;
+    use shuttle::{replay_from_file_with_time_model, replay_with_time_model, FailurePersistence};
+    use std::any::Any;
+    use std::panic;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicBool;
+    use test_log::test;
+
+    fn time_model() -> ConstantSteppedTimeModel {
+        ConstantSteppedTimeModel::new(std::time::Duration::from_millis(10))
+    }
+
+    // Fails when the sleeper wakes up before main is done yielding, which depends on the time model.
+    fn sleeper_wakes_before_main_is_done() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let child = {
+            let flag = flag.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        for _ in 0..50 {
+            thread::yield_now();
+        }
+        assert!(!flag.load(Ordering::SeqCst), "the sleeper woke up first");
+        child.join().unwrap();
+    }
+
+    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(payload) => payload.downcast::<&str>().map(|m| m.to_string()).unwrap_or_default(),
+        }
+    }
+
+    /// Runs the test until it fails, and returns the file its failing schedule was saved to.
+    fn failing_schedule(dir: &Path) -> PathBuf {
+        let dir_inner = dir.to_path_buf();
+        let result = panic::catch_unwind(move || {
+            let mut config = Config::new();
+            config.failure_persistence = FailurePersistence::File(Some(dir_inner));
+            Runner::new_with_time_model(RandomScheduler::new(100), time_model(), config)
+                .run(sleeper_wakes_before_main_is_done);
+        });
+        assert_eq!(
+            panic_message(result.expect_err("test should fail")),
+            "the sleeper woke up first"
+        );
+        dir.join("schedule000.txt")
+    }
+
+    #[test]
+    fn replay_a_schedule() {
+        let dir = tempfile::tempdir().expect("could not create tempdir");
+        let schedule = std::fs::read_to_string(failing_schedule(dir.path())).unwrap();
+        let replayed =
+            panic::catch_unwind(|| replay_with_time_model(sleeper_wakes_before_main_is_done, &schedule, time_model()));
+        assert_eq!(
+            panic_message(replayed.expect_err("replay should fail")),
+            "the sleeper woke up first"
+        );
+    }
+
+    #[test]
+    fn replay_a_schedule_from_a_file() {
+        let dir = tempfile::tempdir().expect("could not create tempdir");
+        let path = failing_schedule(dir.path());
+        let replayed = panic::catch_unwind(|| {
+            replay_from_file_with_time_model(sleeper_wakes_before_main_is_done, path, time_model())
+        });
+        assert_eq!(
+            panic_message(replayed.expect_err("replay should fail")),
+            "the sleeper woke up first"
+        );
+    }
+}
+
+/// The default time model, `FrozenTimeModel`: the clock only moves when no task can run, or on `advance`.
+mod frozen {
+    use super::*;
+    use shuttle::time::frozen::FrozenTimeModel;
+    use test_log::test;
+
+    fn run_frozen(scheduler: impl shuttle::scheduler::Scheduler + 'static, f: impl Fn() + Send + Sync + 'static) {
+        Runner::new_with_time_model(scheduler, FrozenTimeModel::new(), Config::new()).run(f);
+    }
+
+    #[test]
+    fn sleep_moves_the_clock_by_exactly_its_duration() {
+        run_frozen(RandomScheduler::new(10), || {
+            let start = Instant::now();
+            thread::sleep(Duration::from_secs(1));
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn the_clock_does_not_move_at_scheduling_points() {
+        run_frozen(RandomScheduler::new(10), || {
+            let start = Instant::now();
+            let child = thread::spawn(|| {
+                for _ in 0..10 {
+                    thread::yield_now();
+                }
+            });
+            for _ in 0..10 {
+                thread::yield_now();
+            }
+            child.join().unwrap();
+            assert_eq!(Instant::now(), start);
+        });
+    }
+
+    #[test]
+    fn sleepers_wake_in_deadline_order() {
+        run_frozen(DfsScheduler::new(None, false), || {
+            let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sleepers: Vec<_> = [30, 10, 20]
+                .into_iter()
+                .map(|ms| {
+                    let order = order.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(ms));
+                        order.lock().unwrap().push(ms);
+                    })
+                })
+                .collect();
+            for sleeper in sleepers {
+                sleeper.join().unwrap();
+            }
+            assert_eq!(*order.lock().unwrap(), [10, 20, 30]);
+        });
     }
 }
 

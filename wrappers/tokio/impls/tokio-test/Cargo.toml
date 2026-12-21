@@ -21,3 +21,5 @@ futures-core = "0.3.0"
 [dev-dependencies]
 #tokio = { version = "1.2.0", path = "../tokio", features = ["full"] }
 futures-util = "0.3.0"
+# For the tests that choose a time model.
+shuttle = { path = "../../../../shuttle", version = "*", features = ["unstable-time-models"] }

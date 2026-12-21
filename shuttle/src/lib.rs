@@ -214,6 +214,8 @@ pub use shuttle_schedulers::{
     check, check_dfs, check_pct, check_random, check_random_with_seed, check_uncontrolled_nondeterminism, check_urw,
     replay, replay_from_file,
 };
+#[cfg(feature = "unstable-time-models")]
+pub use shuttle_schedulers::{replay_from_file_with_time_model, replay_with_time_model};
 
 #[cfg(feature = "annotation")]
 pub use shuttle_schedulers::annotate_replay;

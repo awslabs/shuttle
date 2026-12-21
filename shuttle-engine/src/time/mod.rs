@@ -2,10 +2,17 @@
 //!
 //! Timing primitives allow Shuttle tests to interact with wall-clock time (Instant, Duration, Timeout, etc.) in a deterministic manner
 //!
-//! Shuttle owns the clock of each execution. The clock starts at the same instant in every execution, doesn't move at
-//! scheduling points, jumps to the next timer's deadline when no task can run, and moves on [`advance`].
+//! How the clock moves depends on the time model of the test. Under the default one, which
+//! [`Runner::new`](crate::Runner::new) and the `check_*` functions use, the clock doesn't move at scheduling points.
+//! It jumps to the next timer's deadline when no task can run, and moves on [`advance`].
 //! `thread::sleep` is a single scheduling point, as before Shuttle modelled time, and moves the clock forward to the
 //! sleep's deadline once the thread continues.
+//!
+//! With the `unstable-time-models` feature, a test can choose another time model, passed to
+//! `Runner::new_with_time_model`: `frozen::FrozenTimeModel`, `constant_stepped::ConstantSteppedTimeModel`, or its own
+//! implementation of `TimeModel`. That interface is unstable: it may change in any release, while we work out how
+//! time models fit with other parts of Shuttle (e.g., one clock per runtime). The timers in this module don't depend
+//! on the feature.
 
 use std::cmp::Ordering;
 use std::future::Future;
@@ -23,11 +30,20 @@ use crate::runtime::execution::ExecutionState;
 use crate::runtime::thread;
 
 mod clock;
+/// Constant stepped time model implementation
+#[cfg(feature = "unstable-time-models")]
+pub mod constant_stepped;
 mod default_model;
+/// Frozen time model implementation
+#[cfg(feature = "unstable-time-models")]
+pub mod frozen;
 mod model;
 
-pub(crate) use clock::{wake_sleepers_until_runnable, Clock};
+pub(crate) use clock::{step_clock, wake_sleepers_until_runnable, Clock};
 pub(crate) use default_model::DefaultTimeModel;
+#[cfg(feature = "unstable-time-models")]
+pub use model::TimeModel;
+#[cfg(not(feature = "unstable-time-models"))]
 pub(crate) use model::TimeModel;
 
 pub use std::time::Duration;
@@ -174,16 +190,19 @@ pub fn sleep(dur: Duration) {
         thread::switch();
         return;
     }
-    // A sleep is a scheduling point, as it was before Shuttle modelled time, after which the thread can run again
-    // right away. That way, tests explore the same schedules whatever they sleep for.
-    let deadline = Instant::now().deadline_after(dur);
-    thread::switch();
-    // However long the thread waited to run again, at least its sleep has passed by now.
-    clock::move_clock(|_| deadline);
+    if ExecutionState::with(|state| state.clock.thread_sleep_is_a_yield()) {
+        let deadline = Instant::now().deadline_after(dur);
+        thread::switch();
+        // However long the thread waited to run again, at least its sleep has passed by now.
+        clock::move_clock(|_| deadline);
+        return;
+    }
+    crate::future::block_on(async_sleep(dur));
 }
 
 /// Moves the clock to the next timer's deadline and wakes the timers that expire there, as Shuttle does when no task
 /// can run. Returns false, and leaves the clock where it is, if no timer is registered. For Shuttle's own tests.
+#[cfg(feature = "unstable-time-models")]
 #[doc(hidden)]
 pub fn fire_next_timer() -> bool {
     let mut fired = false;

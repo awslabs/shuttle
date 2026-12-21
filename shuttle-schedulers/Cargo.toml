@@ -15,3 +15,5 @@ tracing = { version = "0.1.36", default-features = false, features = ["std"] }
 
 [features]
 annotation = ["shuttle-engine/annotation"]
+# Choosing a time model other than the default one. Unstable: it may change in any release.
+unstable-time-models = ["shuttle-engine/unstable-time-models"]

@@ -37,3 +37,6 @@ vector-clocks = []
 # show causal dependence between tasks, so `annotation` implies `vector-clocks`.
 annotation = ["vector-clocks", "dep:serde", "dep:serde_json", "dep:regex"]
 bench-no-vector-clocks = []
+# Choosing a time model other than the default one, and implementing one (see `time`). Unstable: it may change in any
+# release.
+unstable-time-models = []

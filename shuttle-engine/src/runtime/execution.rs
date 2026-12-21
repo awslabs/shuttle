@@ -9,7 +9,7 @@ use crate::runtime::thread::continuation::PooledContinuation;
 use crate::scheduler::{Schedule, Scheduler};
 use crate::sync_types::{ResourceSignature, ResourceType};
 use crate::thread_support::thread_fn;
-use crate::time::{wake_sleepers_until_runnable, Clock, DefaultTimeModel};
+use crate::time::{wake_sleepers_until_runnable, Clock, TimeModel};
 use crate::{backtrace_enabled, Config, MaxSteps, UNGRACEFUL_SHUTDOWN_CONFIG};
 use scoped_tls::scoped_thread_local;
 use smallvec::SmallVec;
@@ -112,6 +112,9 @@ thread_local! {
 /// static variable, but clients get access to it by calling `ExecutionState::with`.
 pub struct Execution {
     scheduler: Rc<RefCell<dyn Scheduler>>,
+    time_model: Rc<RefCell<dyn TimeModel>>,
+    // Whether the test chose the time model (see `Runner::new_with_time_model`).
+    custom_time_model: bool,
     initial_schedule: Schedule,
 }
 
@@ -124,9 +127,16 @@ impl std::fmt::Debug for Execution {
 impl Execution {
     /// Construct a new execution that will use the given scheduler. The execution should then be
     /// invoked via its `run` method, which takes as input the closure for task 0.
-    pub fn new(scheduler: Rc<RefCell<dyn Scheduler>>, initial_schedule: Schedule) -> Self {
+    pub fn new(
+        scheduler: Rc<RefCell<dyn Scheduler>>,
+        initial_schedule: Schedule,
+        time_model: Rc<RefCell<dyn TimeModel>>,
+        custom_time_model: bool,
+    ) -> Self {
         Self {
             scheduler,
+            time_model,
+            custom_time_model,
             initial_schedule,
         }
     }
@@ -175,9 +185,13 @@ impl Execution {
     where
         F: FnOnce() + Send + 'static,
     {
-        let state = RefCell::new(ExecutionState::new(config.clone(), Rc::clone(&self.scheduler)));
+        let state = RefCell::new(ExecutionState::new(
+            config.clone(),
+            Rc::clone(&self.scheduler),
+            Rc::clone(&self.time_model),
+        ));
 
-        init_panic_hook(config.clone());
+        init_panic_hook(config.clone(), self.custom_time_model);
         CurrentSchedule::init(self.initial_schedule.clone());
         UNGRACEFUL_SHUTDOWN_CONFIG.set(config.ungraceful_shutdown_config);
 
@@ -786,7 +800,7 @@ pub enum ExecutionStateBorrowError {
 }
 
 impl ExecutionState {
-    fn new(config: Config, scheduler: Rc<RefCell<dyn Scheduler>>) -> Self {
+    fn new(config: Config, scheduler: Rc<RefCell<dyn Scheduler>>, time_model: Rc<RefCell<dyn TimeModel>>) -> Self {
         let (top_level_dispatch, top_level_dispatch_global_ptr) = tracing::dispatcher::get_default(|dispatch| {
             // While no thread has a scoped default, `get_default` hands out the global default, and
             // nested calls get it too rather than `Dispatch::none()`.
@@ -814,7 +828,7 @@ impl ExecutionState {
             top_level_dispatch_global_ptr,
             runnable_tasks: Vec::with_capacity(DEFAULT_INLINE_TASKS),
             live_tasks: Vec::with_capacity(DEFAULT_INLINE_TASKS),
-            clock: Clock::new(Rc::new(RefCell::new(DefaultTimeModel))),
+            clock: Clock::new(time_model),
         }
     }
 
