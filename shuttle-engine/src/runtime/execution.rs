@@ -9,6 +9,7 @@ use crate::runtime::thread::continuation::PooledContinuation;
 use crate::scheduler::{Schedule, Scheduler};
 use crate::sync_types::{ResourceSignature, ResourceType};
 use crate::thread_support::thread_fn;
+use crate::time::{wake_sleepers_until_runnable, Clock, DefaultTimeModel};
 use crate::{backtrace_enabled, Config, MaxSteps, UNGRACEFUL_SHUTDOWN_CONFIG};
 use scoped_tls::scoped_thread_local;
 use smallvec::SmallVec;
@@ -358,6 +359,8 @@ impl Execution {
     #[inline]
     fn run_to_completion(&mut self, immediately_return_on_panic: bool) -> Result<(), StepError> {
         loop {
+            // If no task can run, the clock moves to the next deadline before the scheduler runs (see `maybe_yield`).
+            wake_sleepers_until_runnable();
             let next_step: Option<Rc<RefCell<PooledContinuation>>> = ExecutionState::with(|state| {
                 state.schedule()?;
                 state.advance_to_next_task();
@@ -514,6 +517,8 @@ pub struct ExecutionState {
     // schedules nothing, and doesn't maintain this: see `tear_down`. It also lets a finished task
     // stand in for a while: see `Task::stand_in`.)
     live_tasks: Vec<TaskId>,
+
+    pub(crate) clock: Clock,
 }
 
 impl std::fmt::Debug for ExecutionState {
@@ -809,6 +814,7 @@ impl ExecutionState {
             top_level_dispatch_global_ptr,
             runnable_tasks: Vec::with_capacity(DEFAULT_INLINE_TASKS),
             live_tasks: Vec::with_capacity(DEFAULT_INLINE_TASKS),
+            clock: Clock::new(Rc::new(RefCell::new(DefaultTimeModel))),
         }
     }
 
@@ -1746,6 +1752,12 @@ impl ExecutionState {
     /// its execution.
     pub fn maybe_yield() -> bool {
         let decision = Self::with(|state| {
+            // A waker the scheduler calls while it wakes timers runs outside of any task, so there is no task to
+            // switch away from.
+            if state.clock.firing() {
+                return Ok(false);
+            }
+
             if state.teardown.is_some() {
                 return state.maybe_yield_in_teardown();
             }
@@ -1765,6 +1777,12 @@ impl ExecutionState {
                 matches!(state.current_task, ScheduledTask::Some(_)) && state.next_task == ScheduledTask::None,
                 "we're inside a task and scheduler should not yet have run"
             );
+
+            // If no task can run until the clock moves, yield without a decision: the outer scheduling loop moves the
+            // clock, which wakes tasks outside of any task, and then runs the scheduler.
+            if state.clock.next_deadline().is_some() && !state.any_runnable() {
+                return Ok(true);
+            }
 
             let result = state.schedule();
             // If scheduling failed, yield so that the outer scheduling loop can handle it.
@@ -2042,6 +2060,16 @@ impl ExecutionState {
     #[track_caller]
     pub fn new_resource_signature(resource_type: ResourceType) -> ResourceSignature {
         ExecutionState::with(|s| s.current_mut().signature.new_resource(resource_type))
+    }
+
+    /// Whether any task is runnable. Only live tasks are checked, as a finished task never runs again.
+    pub(crate) fn any_runnable(&self) -> bool {
+        self.live_tasks.iter().any(|id| self.tasks[id.0].runnable())
+    }
+
+    /// Whether the scheduler has decided which task runs next (see `maybe_yield`).
+    pub(crate) fn has_scheduled(&self) -> bool {
+        self.next_task != ScheduledTask::None
     }
 
     pub fn get_storage<K: Into<StorageKey>, T: 'static>(&self, key: K) -> Option<&T> {
