@@ -15,15 +15,24 @@ use crate::config::{Config, FailurePersistence};
 use crate::runtime::execution::{CurrentSchedule, ExecutionState};
 use crate::scheduler::serialization::serialize_schedule;
 
-// When we last persisted a schedule. Used so that we don't persist the same schedule twice.
 thread_local! {
-    static SCHEDULE_PERSISTED_AT: Cell<usize> = const { Cell::new(0) };
+    // The config of the execution running on this thread, for the panic hook (see `init_panic_hook`).
+    static PANIC_HOOK_CONFIG: std::cell::RefCell<Option<Config>> = const { std::cell::RefCell::new(None) };
+    // The length of the schedule we last persisted in this execution, if any. Used so that we don't persist the
+    // same schedule twice.
+    static SCHEDULE_PERSISTED_AT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Forgets which schedule was persisted last, at the start of an execution. Without this, a failure whose schedule
+/// has the same length as one persisted earlier on the same thread, by another `Runner` say, was never persisted.
+pub(crate) fn forget_persisted_schedule() {
+    SCHEDULE_PERSISTED_AT.set(None);
 }
 
 /// Persist (to stderr or to file) a message describing how to replay a failing schedule.
 pub fn persist_failure(config: &Config) {
     // Don't serialize the same schedule twice.
-    if SCHEDULE_PERSISTED_AT.get() == CurrentSchedule::len() {
+    if SCHEDULE_PERSISTED_AT.get() == Some(CurrentSchedule::len()) {
         return;
     }
 
@@ -51,7 +60,7 @@ pub fn persist_failure(config: &Config) {
         }
     }
 
-    SCHEDULE_PERSISTED_AT.set(CurrentSchedule::len());
+    SCHEDULE_PERSISTED_AT.set(Some(CurrentSchedule::len()));
 }
 
 /// Persist the given serialized schedule to a file and return the new file's path. The file will be
@@ -89,6 +98,9 @@ fn persist_failure_to_file(serialized_schedule: &str, destination: Option<&PathB
 /// See the module documentation for more details on how this method fits into the failure reporting
 /// story.
 pub fn init_panic_hook(config: Config) {
+    // The hook is installed once per process, but each execution may have its own config (where to persist a
+    // failure, say), so the hook reads the config of the execution that is running on its thread.
+    PANIC_HOOK_CONFIG.with(|current| *current.borrow_mut() = Some(config));
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         let original_hook = panic::take_hook();
@@ -101,7 +113,9 @@ pub fn init_panic_hook(config: Config) {
             eprintln!("Task failed, serializing schedule");
             let task_name = ExecutionState::failing_task();
             eprintln!("test panicked in task '{task_name}'");
-            persist_failure(&config);
+            if let Some(config) = PANIC_HOOK_CONFIG.with(|current| current.borrow().clone()) {
+                persist_failure(&config);
+            }
             original_hook(panic_info);
         }));
     });
