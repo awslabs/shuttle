@@ -1,4 +1,4 @@
-#![cfg(all(feature = "time", feature = "sync", feature = "io-util"))]
+#![cfg(feature = "time")]
 
 use shuttle_tokio_stream_impl::{self, StreamExt};
 use tokio::time::{self, sleep, Duration};

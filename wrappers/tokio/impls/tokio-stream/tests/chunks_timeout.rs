@@ -1,5 +1,5 @@
 #![warn(rust_2018_idioms)]
-#![cfg(all(feature = "time", feature = "sync", feature = "io-util"))]
+#![cfg(feature = "time")]
 
 use shuttle_tokio_stream_impl::{self as stream, StreamExt};
 use tokio::time;

@@ -31,6 +31,8 @@ jobs:
         run: cargo test --release --doc --workspace
       - name: cargo check shuttle-enabler --features shuttle
         run: cargo check -p shuttle-enabler --features shuttle
+      - name: cargo nextest shuttle-tokio-stream-impl --all-features
+        run: cargo nextest run --release -p shuttle-tokio-stream-impl --all-features
 
   test-annotation:
     env:
