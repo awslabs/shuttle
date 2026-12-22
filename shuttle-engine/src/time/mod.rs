@@ -1,6 +1,6 @@
 //! Time
 //!
-//! Timing primitives allow Shuttle tests to interact with wall-clock time (Instant, Duration, Timeout, etc.) in a deterministic manner
+//! Timing primitives allow Shuttle tests to interact with wall-clock time (Instant, Duration, sleep, etc.) in a deterministic manner
 //!
 //! How time passes depends on the [`TimeModel`] of the test. Under the default one, which [`Runner::new`](crate::Runner::new)
 //! and the `check_*` functions use, `thread::sleep` is a single scheduling point, as before Shuttle modelled time, and
@@ -15,7 +15,6 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use std::pin::Pin;
 
-use pin_project::pin_project;
 use std::task::{Context, Poll, Waker};
 
 use crate::runtime::execution::ExecutionState;
@@ -233,7 +232,8 @@ impl Instant {
     /// The deadline `duration` after `self`, or `Instant::far_future()` if that is earlier or `self + duration` can't
     /// be represented. A timer that far out is never meant to fire, and capping it keeps the clock, which jumps to the
     /// next deadline when nothing else can run, away from the end of its range.
-    pub(crate) fn deadline_after(self, duration: Duration) -> Instant {
+    #[doc(hidden)]
+    pub fn deadline_after(self, duration: Duration) -> Instant {
         let far_future = Instant::far_future();
         self.checked_add(duration)
             .map_or(far_future, |deadline| deadline.min(far_future))
@@ -363,12 +363,19 @@ pub fn advance(dur: Duration) {
 
 /// Returns a future which sleeps until the duration has elapsed
 /// Behavior of this function depends on the TimeModel provided to Shuttle
+///
+/// Not part of Shuttle's public API: this is the timer behind [`sleep`], and the tokio wrapper's `sleep`, `timeout`
+/// and `interval`.
+#[doc(hidden)]
 pub fn async_sleep(dur: Duration) -> Sleep {
     async_sleep_until(Instant::now().deadline_after(dur))
 }
 
 /// Returns a future which sleeps until the deadline is reached
 /// Behavior of this function depends on the TimeModel provided to Shuttle
+///
+/// Not part of Shuttle's public API (see [`async_sleep`]).
+#[doc(hidden)]
 pub fn async_sleep_until(deadline: Instant) -> Sleep {
     let (id, execution) = ExecutionState::with(|state| {
         state.timer_id_counter += 1;
@@ -384,42 +391,10 @@ pub fn async_sleep_until(deadline: Instant) -> Sleep {
     }
 }
 
-/// Returns an [`Interval`] that ticks every `period`, starting now, so that its first tick completes immediately. Like
-/// tokio's `interval`.
-/// Behavior of this function depends on the TimeModel provided to Shuttle
-///
-/// # Panics
-///
-/// Panics if `period` is zero.
-pub fn async_interval(period: Duration) -> Interval {
-    async_interval_at(Instant::now(), period)
-}
-
-/// Returns an [`Interval`] that ticks every `period`, with its first tick at `start`. Like tokio's `interval_at`.
-/// Behavior of this function depends on the TimeModel provided to Shuttle
-///
-/// # Panics
-///
-/// Panics if `period` is zero.
-///
-/// To limit how often each interval ticks, set the environment variable `SHUTTLE_INTERVAL_TICKS` to the number of
-/// ticks. After that many, the interval never ticks again, as after [`Interval::disable`]. (Setting it to 0 means
-/// intervals never tick.)
-pub fn async_interval_at(start: Instant, period: Duration) -> Interval {
-    assert!(period > Duration::ZERO, "`period` must be non-zero.");
-    let remaining_ticks = std::env::var("SHUTTLE_INTERVAL_TICKS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(usize::MAX);
-    Interval {
-        period,
-        missed_tick_behavior: MissedTickBehavior::default(),
-        sleep: async_sleep_until(start),
-        remaining_ticks,
-    }
-}
-
 /// A future which returns Poll::Pending until its deadline
+///
+/// Not part of Shuttle's public API (see [`async_sleep`]).
+#[doc(hidden)]
 #[derive(Debug)]
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Sleep {
@@ -499,7 +474,10 @@ impl Sleep {
         result
     }
 
-    fn cancel(&mut self) {
+    /// Releases the sleep's timer, so that it no longer wakes the task or moves the clock, until the sleep is polled
+    /// or reset again.
+    #[doc(hidden)]
+    pub fn cancel(&mut self) {
         if std::mem::take(&mut self.registered) {
             // A timer can outlive its execution. Never remove a later execution's registration
             // just because it reused the same timer id.
@@ -517,170 +495,5 @@ impl Sleep {
 impl Drop for Sleep {
     fn drop(&mut self) {
         self.cancel();
-    }
-}
-
-/// A timer that ticks repeatedly at a fixed period, like tokio's `Interval`. Created by [`async_interval`] and
-/// [`async_interval_at`].
-#[derive(Debug)]
-pub struct Interval {
-    period: Duration,
-    missed_tick_behavior: MissedTickBehavior,
-    // Due at the next tick.
-    sleep: Sleep,
-    // How many more ticks the interval may complete (see `async_interval_at`).
-    remaining_ticks: usize,
-}
-
-/// How an [`Interval`] schedules its next tick after it missed one, like tokio's `MissedTickBehavior`. A tick is missed
-/// when it completes more than 5ms after it was due, as in tokio.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum MissedTickBehavior {
-    /// Ticks as fast as possible until caught up: the next tick is due one period after the missed one.
-    #[default]
-    Burst,
-    /// Tick at multiples of period from when tick was called, rather than from start.
-    Delay,
-    /// Skips missed ticks and tick on the next multiple of period from start.
-    Skip,
-}
-
-impl MissedTickBehavior {
-    fn next_deadline(self, missed: Instant, now: Instant, period: Duration) -> Instant {
-        match self {
-            Self::Burst => missed.deadline_after(period),
-            Self::Delay => now.deadline_after(period),
-            Self::Skip => {
-                let behind = u64::try_from((now - missed).as_nanos() % period.as_nanos())
-                    .expect("too much time has elapsed since the interval was supposed to tick");
-                now.deadline_after(period) - Duration::from_nanos(behind)
-            }
-        }
-    }
-}
-
-impl Interval {
-    /// Completes when the next tick is due, and returns the instant it was due at. The first tick completes
-    /// immediately, unless the interval was created with a later start.
-    pub async fn tick(&mut self) -> Instant {
-        std::future::poll_fn(|cx| self.poll_tick(cx)).await
-    }
-
-    /// Returns the period of the interval.
-    pub fn period(&self) -> Duration {
-        self.period
-    }
-
-    /// Polls for the next tick, returning the instant it was due at once it is.
-    pub fn poll_tick(&mut self, cx: &mut Context<'_>) -> Poll<Instant> {
-        if self.remaining_ticks == 0 {
-            return Poll::Pending;
-        }
-        let deadline = self.sleep.deadline();
-        if Pin::new(&mut self.sleep).poll(cx).is_pending() {
-            return Poll::Pending;
-        }
-        self.remaining_ticks -= 1;
-        let now = Instant::now();
-        let next = if now > deadline.deadline_after(Duration::from_millis(5)) {
-            self.missed_tick_behavior.next_deadline(deadline, now, self.period)
-        } else {
-            deadline.deadline_after(self.period)
-        };
-        Pin::new(&mut self.sleep).reset(next);
-        Poll::Ready(deadline)
-    }
-
-    /// Disables the interval: it never ticks again, and its timer no longer moves the clock. This is not part of
-    /// tokio's API.
-    pub fn disable(&mut self) {
-        self.remaining_ticks = 0;
-        self.sleep.cancel();
-    }
-
-    /// Resets the interval so that its next tick is due one period from now.
-    pub fn reset(&mut self) {
-        Pin::new(&mut self.sleep).reset(Instant::now().deadline_after(self.period));
-    }
-
-    /// Sets how the interval schedules its next tick after it missed one.
-    pub fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
-        self.missed_tick_behavior = behavior;
-    }
-
-    /// Returns how the interval schedules its next tick after it missed one.
-    pub fn missed_tick_behavior(&self) -> MissedTickBehavior {
-        self.missed_tick_behavior
-    }
-}
-
-/// Timeout a future
-pub fn async_timeout<F>(d: Duration, f: F) -> Timeout<F>
-where
-    F: Future,
-{
-    Timeout {
-        future: f,
-        sleep: async_sleep(d),
-    }
-}
-
-/// Timeout a future
-#[pin_project]
-#[derive(Debug)]
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct Timeout<F> {
-    #[pin]
-    future: F,
-    #[pin]
-    sleep: Sleep,
-}
-
-/// Elapsed time error variant
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Elapsed(());
-
-impl Elapsed {
-    /// Creates an `Elapsed`. This is not public in tokio; Shuttle exposes it so that wrappers can model timeouts.
-    pub fn new() -> Self {
-        Elapsed(())
-    }
-}
-
-impl std::fmt::Display for Elapsed {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        "deadline has elapsed".fmt(fmt)
-    }
-}
-
-impl std::error::Error for Elapsed {}
-
-impl From<Elapsed> for std::io::Error {
-    fn from(_err: Elapsed) -> std::io::Error {
-        std::io::ErrorKind::TimedOut.into()
-    }
-}
-
-impl<F> Future for Timeout<F>
-where
-    F: Future,
-{
-    type Output = std::result::Result<F::Output, Elapsed>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut this = self.project();
-        match this.future.poll(cx) {
-            Poll::Ready(value) => {
-                this.sleep.get_mut().cancel();
-                Poll::Ready(Ok(value))
-            }
-            Poll::Pending => match this.sleep.as_mut().poll(cx) {
-                Poll::Ready(()) => {
-                    this.sleep.get_mut().cancel();
-                    Poll::Ready(Err(Elapsed(())))
-                }
-                Poll::Pending => Poll::Pending,
-            },
-        }
     }
 }

@@ -1,5 +1,5 @@
-//! Shuttle's version of `tokio::time`, built on Shuttle's time model (see [`shuttle::time`]). Apart from [`Timeout`],
-//! its types and functions are Shuttle's, under tokio's names.
+//! Shuttle's version of `tokio::time`, built on Shuttle's time model (see [`shuttle::time`]). [`Instant`], [`Sleep`],
+//! [`pause`] and [`resume`] are Shuttle's, under tokio's names; [`Timeout`] and [`Interval`] are built on [`Sleep`].
 //!
 //! [`Instant::now`] returns the simulated time of the current execution, and [`sleep`], [`timeout`] and [`interval`]
 //! complete when the time model's clock reaches their deadlines. How that clock moves depends on the time model of the
@@ -20,11 +20,9 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use tracing::trace;
 
-pub use shuttle::time::{
-    async_interval as interval, async_interval_at as interval_at, async_sleep as sleep,
-    async_sleep_until as sleep_until, pause, resume, Interval, MissedTickBehavior, Sleep,
-};
+pub use shuttle::time::{async_sleep as sleep, async_sleep_until as sleep_until, pause, resume, Sleep};
 pub use std::time::Duration;
+pub use tokio::time::MissedTickBehavior;
 
 /// Moves the clock of Shuttle's time model forward by `duration`, like tokio's `advance`.
 pub async fn advance(duration: Duration) {
@@ -35,11 +33,6 @@ pub async fn advance(duration: Duration) {
 /// Under Shuttle, `std::time::Instant` is this same type, so [`Instant::from_std`] and [`Instant::into_std`] are
 /// no-ops.
 pub use shuttle::time::Instant;
-
-/// Errors of this module, as in tokio.
-pub mod error {
-    pub use shuttle::time::Elapsed;
-}
 
 // Timeouts complete when their deadline passes under the time model. Test frameworks can also expire them on demand:
 // a trigger expires the timeouts of the tasks whose labels it matches. This is achieved by remembering the task that
@@ -185,6 +178,7 @@ where
         }
         let this = self.project();
         if let Poll::Ready(r) = this.future.poll(cx) {
+            this.delay.get_mut().cancel();
             return Poll::Ready(Ok(r));
         }
         let triggered = with_timeout_table(|table| {
@@ -276,4 +270,155 @@ where
     T: Future,
 {
     timeout_inner(sleep_until(deadline), future)
+}
+
+pub mod error {
+    /// Errors returned by `Timeout`.
+    ///
+    /// This error is returned when a timeout expires before the function was able
+    /// to finish.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct Elapsed(());
+
+    // ===== impl Elapsed =====
+
+    impl Elapsed {
+        // Note that this is not `pub` in Tokio. We expose it to enable modelling of timeouts.
+        pub fn new() -> Self {
+            Elapsed(())
+        }
+    }
+
+    impl std::fmt::Display for Elapsed {
+        fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            "deadline has elapsed".fmt(fmt)
+        }
+    }
+
+    impl std::error::Error for Elapsed {}
+
+    impl From<Elapsed> for std::io::Error {
+        fn from(_err: Elapsed) -> std::io::Error {
+            std::io::ErrorKind::TimedOut.into()
+        }
+    }
+}
+
+/// Interval returned by [`interval`] and [`interval_at`]. It ticks when the clock of Shuttle's time model reaches each
+/// tick's deadline.
+#[derive(Debug)]
+pub struct Interval {
+    period: Duration,
+    missed_tick_behavior: MissedTickBehavior,
+    // Due at the next tick.
+    sleep: Sleep,
+    // How many more ticks the interval may complete (see `interval_at`).
+    remaining_ticks: usize,
+}
+
+/// Creates new [`Interval`] that yields with interval of `period`. The first
+/// tick completes immediately.
+///
+/// # Panics
+///
+/// Panics if `period` is zero.
+pub fn interval(period: Duration) -> Interval {
+    interval_at(Instant::now(), period)
+}
+
+/// Creates new [`Interval`] that yields with interval of `period` with the
+/// first tick completing at `start`. The default [`MissedTickBehavior`] is
+/// [`Burst`](MissedTickBehavior::Burst), but this can be configured
+/// by calling [`set_missed_tick_behavior`](Interval::set_missed_tick_behavior).
+///
+/// An interval will tick indefinitely. At any time, the [`Interval`] value can
+/// be dropped. This cancels the interval.
+///
+/// To limit how often each interval ticks, set the environment variable `SHUTTLE_INTERVAL_TICKS` to the number of
+/// ticks. After that many, the interval never ticks again, as after [`Interval::disable`]. (Setting it to 0 means
+/// intervals never tick.)
+///
+/// # Panics
+///
+/// Panics if `period` is zero.
+pub fn interval_at(start: Instant, period: Duration) -> Interval {
+    assert!(period > Duration::ZERO, "`period` must be non-zero.");
+    let remaining_ticks = std::env::var("SHUTTLE_INTERVAL_TICKS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    Interval {
+        period,
+        missed_tick_behavior: MissedTickBehavior::default(),
+        sleep: sleep_until(start),
+        remaining_ticks,
+    }
+}
+
+/// The deadline of the next tick after the tick due at `missed` completed late, at `now`. A tick is missed when it
+/// completes more than 5ms after it was due, as in tokio.
+fn next_deadline(behavior: MissedTickBehavior, missed: Instant, now: Instant, period: Duration) -> Instant {
+    match behavior {
+        MissedTickBehavior::Burst => missed.deadline_after(period),
+        MissedTickBehavior::Delay => now.deadline_after(period),
+        MissedTickBehavior::Skip => {
+            let behind = u64::try_from((now - missed).as_nanos() % period.as_nanos())
+                .expect("too much time has elapsed since the interval was supposed to tick");
+            now.deadline_after(period) - Duration::from_nanos(behind)
+        }
+    }
+}
+
+impl Interval {
+    /// Completes when the next instant in the interval has been reached.
+    pub async fn tick(&mut self) -> Instant {
+        std::future::poll_fn(|cx| self.poll_tick(cx)).await
+    }
+
+    /// Polls for the next instant in the interval to be reached.
+    pub fn poll_tick(&mut self, cx: &mut Context<'_>) -> Poll<Instant> {
+        if self.remaining_ticks == 0 {
+            return Poll::Pending;
+        }
+        let deadline = self.sleep.deadline();
+        if Pin::new(&mut self.sleep).poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.remaining_ticks -= 1;
+        let now = Instant::now();
+        let next = if now > deadline.deadline_after(Duration::from_millis(5)) {
+            next_deadline(self.missed_tick_behavior, deadline, now, self.period)
+        } else {
+            deadline.deadline_after(self.period)
+        };
+        Pin::new(&mut self.sleep).reset(next);
+        Poll::Ready(deadline)
+    }
+
+    /// Returns the [`MissedTickBehavior`] strategy currently being used.
+    pub fn missed_tick_behavior(&self) -> MissedTickBehavior {
+        self.missed_tick_behavior
+    }
+
+    /// Sets the [`MissedTickBehavior`] strategy that should be used.
+    pub fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
+        self.missed_tick_behavior = behavior;
+    }
+
+    /// Resets the interval to complete one period after the current time.
+    pub fn reset(&mut self) {
+        Pin::new(&mut self.sleep).reset(Instant::now().deadline_after(self.period));
+    }
+
+    /// Disables the interval: it never ticks again, and its timer no longer moves the clock. This is not part of
+    /// tokio's API.
+    pub fn disable(&mut self) {
+        self.remaining_ticks = 0;
+        self.sleep.cancel();
+    }
+
+    /// Returns the period of the interval.
+    pub fn period(&self) -> Duration {
+        self.period
+    }
 }
