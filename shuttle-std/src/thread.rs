@@ -3,11 +3,13 @@
 use shuttle_engine::runtime::execution::ExecutionState;
 use shuttle_engine::runtime::task::TaskId;
 use shuttle_engine::runtime::thread;
+use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+pub use shuttle_engine::time::sleep;
 pub use std::thread::{panicking, Result};
 
 /// A unique identifier for a running thread
@@ -401,12 +403,6 @@ pub fn yield_now() {
     shuttle_engine::thread_support::yield_now();
 }
 
-/// Puts the current thread to sleep for at least the specified amount of time.
-// Note that Shuttle does not model time, so this behaves just like a context switch.
-pub fn sleep(_dur: Duration) {
-    thread::switch();
-}
-
 /// Get a handle to the thread that invokes it
 pub fn current() -> Thread {
     let (task_id, name) = ExecutionState::with(|s| {
@@ -439,9 +435,9 @@ pub fn park() {
 /// Blocks unless or until the current thread's token is made available or the specified duration
 /// has been reached (may wake spuriously).
 ///
-/// Note that Shuttle does not model time, so this behaves identically to `park`. In particular,
-/// Shuttle does not assume that the timeout will ever fire, so if all threads are blocked in a call
-/// to `park_timeout` it will be treated as a deadlock.
+/// Note that this ignores `dur` and Shuttle's time model, so it behaves identically to `park`. In
+/// particular, Shuttle does not assume that the timeout will ever fire, so if all threads are blocked
+/// in a call to `park_timeout` it will be treated as a deadlock.
 pub fn park_timeout(_dur: Duration) {
     park();
 }

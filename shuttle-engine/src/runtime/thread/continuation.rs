@@ -1,5 +1,6 @@
 use crate::config::UNGRACEFUL_SHUTDOWN_CONFIG;
 use crate::runtime::execution::ExecutionState;
+use crate::time::step_time_model;
 use corosensei::Yielder;
 use corosensei::{stack::DefaultStack, Coroutine, CoroutineResult};
 use scoped_tls::scoped_thread_local;
@@ -474,6 +475,7 @@ pub fn switch() {
             ContinuationInput::Cancel => unreachable!("only a task that is between polls is cancelled"),
         }
     }
+    step_time_model();
 }
 
 /// Like `switch`, but does nothing where the current task can't switch: outside of an execution, while
@@ -494,7 +496,12 @@ pub fn switch_if_not_stopping() {
 pub(crate) fn switch_between_polls() -> bool {
     crate::annotations::record_tick();
     trace!("switch between polls");
-    ExecutionState::maybe_yield() && suspend() == ContinuationInput::Cancel
+    if ExecutionState::maybe_yield() && suspend() == ContinuationInput::Cancel {
+        return true;
+    }
+    // A scheduling decision between polls is a step of the clock too, as at the end of `switch`.
+    step_time_model();
+    false
 }
 
 /// Suspend the current task's continuation, and return what it is resumed with.

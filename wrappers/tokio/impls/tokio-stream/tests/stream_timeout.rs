@@ -1,4 +1,4 @@
-#![cfg(all(feature = "time", feature = "sync", feature = "io-util"))]
+#![cfg(feature = "time")]
 
 use shuttle_tokio_stream_impl::{self, StreamExt};
 use tokio::time::{self, sleep, Duration};
@@ -17,11 +17,6 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-// TODO: The tests here are `ignore`d because they rely on pausing and manually advancing time,
-//       and thus fail as time is currently unsupported. However, they are good tests to have if
-//       we ever add time support, which is why they are not removed entirely.
-
-#[ignore]
 #[tokio::test]
 async fn basic_usage() {
     time::pause();
@@ -69,7 +64,6 @@ async fn basic_usage() {
     assert_ready_eq!(stream.poll_next(), None);
 }
 
-#[ignore]
 #[tokio::test]
 async fn return_elapsed_errors_only_once() {
     time::pause();
@@ -100,7 +94,6 @@ async fn return_elapsed_errors_only_once() {
     assert_ready_eq!(stream.poll_next(), None);
 }
 
-#[ignore]
 #[tokio::test]
 async fn no_timeouts() {
     let stream = stream::iter(vec![1, 3, 5]).then(maybe_sleep).timeout(ms(100));

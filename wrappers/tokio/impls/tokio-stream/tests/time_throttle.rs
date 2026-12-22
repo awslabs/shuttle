@@ -1,5 +1,5 @@
 #![warn(rust_2018_idioms)]
-#![cfg(all(feature = "time", feature = "sync", feature = "io-util"))]
+#![cfg(feature = "time")]
 
 use shuttle_tokio_stream_impl::StreamExt;
 use tokio::time;
@@ -7,11 +7,6 @@ use tokio_test::*;
 
 use std::time::Duration;
 
-// TODO: This test is `ignore`d because it relies on pausing and manually advancing time,
-//       and thus fail as time is currently unsupported. However, it is good tests to have if
-//       we ever add time support, which is why it is not removed entirely.
-
-#[ignore]
 #[tokio::test]
 async fn usage() {
     time::pause();

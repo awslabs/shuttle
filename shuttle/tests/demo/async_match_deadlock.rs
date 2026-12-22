@@ -6,13 +6,9 @@
 
 use shuttle::future as tokio;
 use shuttle::sync::{Arc, RwLock};
+use shuttle::time::async_sleep as sleep;
 use std::time::Duration;
 use test_log::test;
-
-/// We don't have an equivalent of `tokio::time::sleep`, but yielding has basically the same effect
-async fn sleep(_duration: Duration) {
-    shuttle::future::yield_now().await;
-}
 
 #[derive(Default)]
 struct State {

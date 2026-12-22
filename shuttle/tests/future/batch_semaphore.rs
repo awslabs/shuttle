@@ -1381,3 +1381,39 @@ fn drop_of_reserving_acquire_after_store_is_a_separate_step() {
         None,
     );
 }
+
+// When a task takes the permits of an unfair semaphore, the other queued waiters that can no longer succeed go
+// back to sleep. A waker from elsewhere must still wake them: here B races acquiring the permit against a sleep,
+// while main releases the permit and takes it back right away, so B's sleep must wake B rather than B deadlock.
+fn sleep_raced_with_acquire_wakes(fairness: Fairness) {
+    use futures::future::{select, Either};
+    use shuttle::time::{async_sleep, Duration};
+
+    let sem = Arc::new(BatchSemaphore::new(1, fairness));
+    sem.acquire_blocking(1).unwrap();
+    let waiter = {
+        let sem = sem.clone();
+        future::spawn(async move {
+            let acquire = std::pin::pin!(sem.acquire(1));
+            let deadline = std::pin::pin!(async_sleep(Duration::from_millis(10)));
+            if let Either::Left((acquired, _)) = select(acquire, deadline).await {
+                acquired.unwrap();
+                sem.release(1);
+            }
+        })
+    };
+    sem.release(1);
+    sem.acquire_blocking(1).unwrap();
+    future::block_on(waiter).unwrap();
+    sem.release(1);
+}
+
+#[test]
+fn sleep_raced_with_strictly_fair_acquire_wakes() {
+    check_dfs(|| sleep_raced_with_acquire_wakes(Fairness::StrictlyFair), None);
+}
+
+#[test]
+fn sleep_raced_with_unfair_acquire_wakes() {
+    check_dfs(|| sleep_raced_with_acquire_wakes(Fairness::Unfair), None);
+}
