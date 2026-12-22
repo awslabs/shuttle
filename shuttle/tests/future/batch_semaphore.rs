@@ -1383,10 +1383,9 @@ fn drop_of_reserving_acquire_after_store_is_a_separate_step() {
 }
 
 // When a task takes the permits of an unfair semaphore, the other queued waiters that can no longer succeed go
-// back to sleep. A waker from elsewhere must still wake them: here B waits for the permit or a sleep, whichever
-// completes first, while main releases the permit and takes it back right away, so B's sleep must complete rather
-// than B deadlock.
-fn timeout_around_acquire_fires(fairness: Fairness) {
+// back to sleep. A waker from elsewhere must still wake them: here B races acquiring the permit against a sleep,
+// while main releases the permit and takes it back right away, so B's sleep must wake B rather than B deadlock.
+fn sleep_raced_with_acquire_wakes(fairness: Fairness) {
     use futures::future::{select, Either};
     use shuttle::time::{async_sleep, Duration};
 
@@ -1410,11 +1409,11 @@ fn timeout_around_acquire_fires(fairness: Fairness) {
 }
 
 #[test]
-fn timeout_around_strictly_fair_acquire_fires() {
-    check_dfs(|| timeout_around_acquire_fires(Fairness::StrictlyFair), None);
+fn sleep_raced_with_strictly_fair_acquire_wakes() {
+    check_dfs(|| sleep_raced_with_acquire_wakes(Fairness::StrictlyFair), None);
 }
 
 #[test]
-fn timeout_around_unfair_acquire_fires() {
-    check_dfs(|| timeout_around_acquire_fires(Fairness::Unfair), None);
+fn sleep_raced_with_unfair_acquire_wakes() {
+    check_dfs(|| sleep_raced_with_acquire_wakes(Fairness::Unfair), None);
 }

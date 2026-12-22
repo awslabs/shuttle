@@ -1,4 +1,4 @@
-//! Time
+//! Shuttle Time Modeling
 //!
 //! Timing primitives allow Shuttle tests to interact with wall-clock time (Instant, Duration, sleep, etc.) in a deterministic manner
 //!
@@ -148,7 +148,6 @@ pub(crate) const SIMULATED_EPOCH: std::time::Duration = std::time::Duration::fro
 
 /// A Shuttle Instant
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-#[non_exhaustive]
 pub enum Instant {
     /// Deterministically simulated clock time, represented by a Duration since an arbitrary epoch. The clock starts
     /// at the same instant in every execution, which is not the epoch itself.
@@ -300,14 +299,14 @@ impl PartialOrd for Instant {
 }
 
 /// Puts the current thread to sleep
-/// Behavior of this function depends on the TimeModel provided to Shuttle, except that a sleep of
-/// `Duration::ZERO` is always just a scheduling point, like `yield_now` but without its hint to the
-/// scheduler: it registers no timer, and the clock only moves as it does at any scheduling point.
+/// Behavior of this function depends on the TimeModel provided to Shuttle. Under the default time model, every sleep,
+/// including one of `Duration::ZERO`, is a scheduling point. Under the others, the thread waits for the sleep's timer
+/// like an async sleep, so a sleep of `Duration::ZERO` completes at once, without a scheduling point.
 pub fn sleep(dur: Duration) {
     // A destructor can sleep while its task unwinds, or while the execution is torn down. Nothing wakes a sleeper
     // once the execution has finished, so these sleeps are just a scheduling point, as every sleep was before time
     // models.
-    if dur == Duration::ZERO || std::thread::panicking() || ExecutionState::with(|state| state.in_cleanup()) {
+    if std::thread::panicking() || ExecutionState::with(|state| state.in_cleanup()) {
         thread::switch();
         return;
     }

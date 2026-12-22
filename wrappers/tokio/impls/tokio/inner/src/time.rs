@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use tracing::trace;
 
+#[doc(inline)]
 pub use shuttle::time::{async_sleep as sleep, async_sleep_until as sleep_until, pause, resume, Sleep};
 pub use std::time::Duration;
 pub use tokio::time::MissedTickBehavior;
@@ -173,10 +174,11 @@ where
             let entry = map.entries.get(&slot).unwrap();
             matches!(entry.state, TimeoutState::Expired)
         });
+        let mut this = self.project();
         if timed_out {
+            this.delay.get_mut().cancel();
             return Poll::Ready(Err(error::Elapsed::new()));
         }
-        let this = self.project();
         if let Poll::Ready(r) = this.future.poll(cx) {
             this.delay.get_mut().cancel();
             return Poll::Ready(Ok(r));
@@ -193,10 +195,14 @@ where
             }
         });
         if triggered {
+            this.delay.get_mut().cancel();
             return Poll::Ready(Err(error::Elapsed::new()));
         }
-        match this.delay.poll(cx) {
-            Poll::Ready(()) => Poll::Ready(Err(error::Elapsed::new())),
+        match this.delay.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                this.delay.get_mut().cancel();
+                Poll::Ready(Err(error::Elapsed::new()))
+            }
             Poll::Pending => Poll::Pending,
         }
     }

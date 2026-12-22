@@ -5,8 +5,7 @@ use super::{constant_stepped::ConstantSteppedTimeModel, Duration, Instant, TimeM
 /// The time model of [`Runner::new`](crate::Runner::new), which keeps how Shuttle behaved before time models:
 /// `thread::sleep` is a single scheduling point, after which the sleeping thread can run again right away, so tests
 /// explore the same schedules whatever they sleep for. When the thread continues, the clock moves forward to the
-/// deadline of its sleep. The clock doesn't move otherwise, and the timers of async sleeps, timeouts and intervals
-/// fire when the clock reaches them or when no task can run, as under [`FrozenTimeModel`](super::frozen::FrozenTimeModel).
+/// deadline of its sleep. The clock doesn't move otherwise, as under the [`FrozenTimeModel`](super::frozen::FrozenTimeModel).
 ///
 /// Clients can't name this type, so that it can change, or be renamed, later.
 #[derive(Debug)]
