@@ -1,12 +1,10 @@
 use std::{
     cmp::max,
     collections::{BTreeMap, HashMap},
-    task::Waker,
+    task::{Poll, Waker},
 };
 
-use tracing::{trace, warn};
-
-use crate::time::WakerRegistered;
+use tracing::trace;
 
 use super::{Duration, Instant, TimeModel, SIMULATED_EPOCH};
 
@@ -25,6 +23,8 @@ pub struct ConstantSteppedTimeModel {
     waiters: BTreeMap<SleepKey, Waker>,
     // Index registrations by id so resetting or cancelling a timer also removes its old deadline.
     sleep_keys: HashMap<u64, SleepKey>,
+    // Set by `pause`: the clock doesn't move at scheduling points until `resume`.
+    paused: bool,
 }
 
 impl ConstantSteppedTimeModel {
@@ -35,32 +35,35 @@ impl ConstantSteppedTimeModel {
             current_time: SIMULATED_EPOCH,
             waiters: BTreeMap::new(),
             sleep_keys: HashMap::new(),
+            paused: false,
         }
     }
 }
 
 impl TimeModel for ConstantSteppedTimeModel {
     fn pause(&mut self) {
-        warn!("Pausing stepped model has no effect")
+        self.paused = true;
     }
 
     fn resume(&mut self) {
-        warn!("Resuming stepped model has no effect")
+        self.paused = false;
     }
 
     fn step(&mut self) {
         // A frozen clock doesn't need a trace event at every scheduling point.
-        if self.step_size.is_zero() {
+        if self.step_size.is_zero() || self.paused {
             return;
         }
         self.current_time = self.current_time.saturating_add(self.step_size);
         trace!("time step to {:?}", self.current_time);
     }
 
+    fn needs_step(&self) -> bool {
+        !self.step_size.is_zero()
+    }
+
     fn new_execution(&mut self) {
-        self.current_time = SIMULATED_EPOCH;
-        self.waiters.clear();
-        self.sleep_keys.clear();
+        *self = Self::new(self.step_size);
     }
 
     fn instant(&self) -> Instant {
@@ -80,11 +83,11 @@ impl TimeModel for ConstantSteppedTimeModel {
         self.current_time = self.current_time.saturating_add(dur);
     }
 
-    fn register_sleep(&mut self, deadline: Instant, sleep_id: u64, waker: Waker) -> WakerRegistered {
+    fn register_sleep(&mut self, deadline: Instant, sleep_id: u64, waker: Waker) -> Poll<()> {
         let deadline = deadline.unwrap_simulated();
         if deadline <= self.current_time {
             self.unregister_sleep(sleep_id);
-            return WakerRegistered::NotRegistered;
+            return Poll::Ready(());
         }
 
         let key = SleepKey { deadline, sleep_id };
@@ -95,7 +98,7 @@ impl TimeModel for ConstantSteppedTimeModel {
         }
         self.waiters.insert(key, waker);
 
-        WakerRegistered::Registered
+        Poll::Pending
     }
 
     fn unregister_sleep(&mut self, sleep_id: u64) {

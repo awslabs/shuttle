@@ -367,7 +367,7 @@ mod regressions {
                 let counts = Arc::new(CountWake::default());
                 let waker = Waker::from(counts.clone());
                 let mut cx = Context::from_waker(&waker);
-                let mut sleep = Box::pin(async_sleep(Duration::from_secs(1)));
+                let mut sleep = std::pin::pin!(async_sleep(Duration::from_secs(1)));
                 assert!(sleep.as_mut().poll(&mut cx).is_pending());
                 advance(Duration::from_secs(1));
                 assert_eq!(counts.0.load(Ordering::SeqCst), 1);
@@ -389,7 +389,7 @@ mod regressions {
                 let counts = Arc::new(CountWake::default());
                 let waker = Waker::from(counts.clone());
                 let mut cx = Context::from_waker(&waker);
-                let mut sleep = Box::pin(async_sleep(Duration::from_secs(10)));
+                let mut sleep = std::pin::pin!(async_sleep(Duration::from_secs(10)));
                 assert!(sleep.as_mut().poll(&mut cx).is_pending());
                 sleep.as_mut().reset(Instant::now());
                 assert_eq!(counts.0.load(Ordering::SeqCst), 1);
@@ -408,7 +408,7 @@ mod regressions {
                 let counts = Arc::new(CountWake::default());
                 let waker = Waker::from(counts.clone());
                 let mut cx = Context::from_waker(&waker);
-                let mut sleep = Box::pin(async_sleep(Duration::from_secs(10)));
+                let mut sleep = std::pin::pin!(async_sleep(Duration::from_secs(10)));
                 assert!(sleep.as_mut().poll(&mut cx).is_pending());
                 sleep.as_mut().reset(start + Duration::from_secs(20));
                 assert!(fire_next_timer());
@@ -450,7 +450,7 @@ mod regressions {
                 let second = Arc::new(CountWake::default());
                 let first_waker = Waker::from(first.clone());
                 let second_waker = Waker::from(second.clone());
-                let mut sleep = Box::pin(async_sleep(Duration::from_secs(1)));
+                let mut sleep = std::pin::pin!(async_sleep(Duration::from_secs(1)));
                 assert!(sleep.as_mut().poll(&mut Context::from_waker(&first_waker)).is_pending());
                 assert!(sleep
                     .as_mut()
@@ -473,7 +473,7 @@ mod regressions {
                 let waker = Waker::from(counts.clone());
                 let mut cx = Context::from_waker(&waker);
                 let inner = poll_fn(|_| if complete.get() { Poll::Ready(42) } else { Poll::Pending });
-                let mut timeout = Box::pin(async_timeout(Duration::from_secs(3600), inner));
+                let mut timeout = std::pin::pin!(async_timeout(Duration::from_secs(3600), inner));
                 assert!(timeout.as_mut().poll(&mut cx).is_pending());
                 complete.set(true);
                 assert_eq!(timeout.as_mut().poll(&mut cx), Poll::Ready(Ok(42)));
@@ -514,6 +514,26 @@ mod regressions {
                 drop(interval);
                 assert_eq!(Arc::strong_count(&counts), 2);
                 assert!(!fire_next_timer());
+            },
+            1,
+        );
+    }
+
+    #[test]
+    fn disabling_an_interval_stops_its_ticks_and_releases_its_timer() {
+        shuttle::check_random(
+            || {
+                let counts = Arc::new(CountWake::default());
+                let waker = Waker::from(counts.clone());
+                let mut cx = Context::from_waker(&waker);
+                let mut interval = async_interval(Duration::from_secs(1));
+                assert!(interval.poll_tick(&mut cx).is_ready());
+                assert!(interval.poll_tick(&mut cx).is_pending());
+                interval.disable();
+                assert!(!fire_next_timer());
+                advance(Duration::from_secs(10));
+                assert!(interval.poll_tick(&mut cx).is_pending());
+                assert_eq!(counts.0.load(Ordering::SeqCst), 0);
             },
             1,
         );
@@ -726,7 +746,7 @@ mod advance {
     use super::*;
     use shuttle::sync::atomic::AtomicBool;
     use shuttle::time::frozen::FrozenTimeModel;
-    use shuttle::time::{advance, TimeModel, WakerRegistered};
+    use shuttle::time::{advance, TimeModel};
     use std::collections::HashSet;
     use std::future::Future;
     use std::sync::Mutex as StdMutex;
@@ -800,7 +820,7 @@ mod advance {
         fn advance(&mut self, duration: Duration) {
             self.0.advance(duration)
         }
-        fn register_sleep(&mut self, deadline: Instant, id: u64, waker: Waker) -> WakerRegistered {
+        fn register_sleep(&mut self, deadline: Instant, id: u64, waker: Waker) -> std::task::Poll<()> {
             self.0.register_sleep(deadline, id, waker)
         }
         fn unregister_sleep(&mut self, id: u64) {
@@ -854,9 +874,11 @@ mod teardown {
 
     struct PollSleepOnDrop;
 
+    // During teardown the clock no longer moves, so a `Sleep` completes after a scheduling point, as `thread::sleep`
+    // does there.
     impl Drop for PollSleepOnDrop {
         fn drop(&mut self) {
-            assert!(async_sleep(Duration::from_millis(1)).now_or_never().is_none());
+            assert!(async_sleep(Duration::from_millis(1)).now_or_never().is_some());
         }
     }
 
@@ -1262,7 +1284,7 @@ mod replay {
     }
 }
 
-/// The default time model, `FrozenTimeModel`: the clock only moves when no task can run, or on `advance`.
+/// `FrozenTimeModel`: the clock only moves when no task can run, or on `advance`.
 mod frozen {
     use super::*;
     use shuttle::time::frozen::FrozenTimeModel;
@@ -1453,4 +1475,28 @@ mod default_model {
             10,
         );
     }
+}
+
+/// `pause` stops a stepped clock at scheduling points until `resume`, and a new execution starts unpaused.
+#[test]
+fn pause_stops_a_stepped_clock_until_resume() {
+    let time_model = ConstantSteppedTimeModel::new(Duration::from_millis(1));
+    let runner = Runner::new_with_time_model(RandomScheduler::new(3), time_model, Config::new());
+    runner.run(|| {
+        let start = Instant::now();
+        thread::yield_now();
+        assert!(start.elapsed() > Duration::ZERO, "a new execution starts unpaused");
+        shuttle::time::pause();
+        let paused = Instant::now();
+        for _ in 0..10 {
+            thread::yield_now();
+        }
+        assert_eq!(paused.elapsed(), Duration::ZERO);
+        shuttle::time::advance(Duration::from_secs(1));
+        assert_eq!(paused.elapsed(), Duration::from_secs(1));
+        shuttle::time::resume();
+        let resumed = Instant::now();
+        thread::yield_now();
+        assert!(resumed.elapsed() > Duration::ZERO);
+    });
 }

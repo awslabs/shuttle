@@ -1381,3 +1381,36 @@ fn drop_of_reserving_acquire_after_store_is_a_separate_step() {
         None,
     );
 }
+
+// When a task takes the permits of an unfair semaphore, the other queued waiters that can no longer succeed go
+// back to sleep. A waker from elsewhere must still wake them: here B waits for the permit under a timeout, while
+// main releases the permit and takes it back right away, so B must time out rather than deadlock.
+fn timeout_around_acquire_fires(fairness: Fairness) {
+    use shuttle::time::{async_timeout, Duration};
+
+    let sem = Arc::new(BatchSemaphore::new(1, fairness));
+    sem.acquire_blocking(1).unwrap();
+    let waiter = {
+        let sem = sem.clone();
+        future::spawn(async move {
+            let acquired = async_timeout(Duration::from_millis(10), sem.acquire(1)).await;
+            if acquired.is_ok() {
+                sem.release(1);
+            }
+        })
+    };
+    sem.release(1);
+    sem.acquire_blocking(1).unwrap();
+    future::block_on(waiter).unwrap();
+    sem.release(1);
+}
+
+#[test]
+fn timeout_around_strictly_fair_acquire_fires() {
+    check_dfs(|| timeout_around_acquire_fires(Fairness::StrictlyFair), None);
+}
+
+#[test]
+fn timeout_around_unfair_acquire_fires() {
+    check_dfs(|| timeout_around_acquire_fires(Fairness::Unfair), None);
+}

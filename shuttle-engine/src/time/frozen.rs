@@ -1,6 +1,4 @@
-use std::task::Waker;
-
-use crate::time::WakerRegistered;
+use std::task::{Poll, Waker};
 
 use super::{constant_stepped::ConstantSteppedTimeModel, Duration, Instant, TimeModel};
 
@@ -41,6 +39,10 @@ impl TimeModel for FrozenTimeModel {
         self.inner.step();
     }
 
+    fn needs_step(&self) -> bool {
+        self.inner.needs_step()
+    }
+
     fn new_execution(&mut self) {
         self.inner.new_execution();
     }
@@ -57,7 +59,7 @@ impl TimeModel for FrozenTimeModel {
         self.inner.advance(dur);
     }
 
-    fn register_sleep(&mut self, deadline: Instant, sleep_id: u64, waker: Waker) -> WakerRegistered {
+    fn register_sleep(&mut self, deadline: Instant, sleep_id: u64, waker: Waker) -> Poll<()> {
         self.inner.register_sleep(deadline, sleep_id, waker)
     }
 

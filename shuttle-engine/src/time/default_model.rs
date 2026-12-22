@@ -1,6 +1,4 @@
-use std::task::Waker;
-
-use crate::time::WakerRegistered;
+use std::task::{Poll, Waker};
 
 use super::{constant_stepped::ConstantSteppedTimeModel, Duration, Instant, TimeModel};
 
@@ -37,19 +35,27 @@ impl TimeModel for DefaultTimeModel {
         self.inner.step();
     }
 
+    fn needs_step(&self) -> bool {
+        self.inner.needs_step()
+    }
+
     fn instant(&self) -> Instant {
         self.inner.instant()
     }
 
-    fn pause(&mut self) {}
+    fn pause(&mut self) {
+        self.inner.pause();
+    }
 
-    fn resume(&mut self) {}
+    fn resume(&mut self) {
+        self.inner.resume();
+    }
 
     fn advance(&mut self, duration: Duration) {
         self.inner.advance(duration);
     }
 
-    fn register_sleep(&mut self, deadline: Instant, id: u64, waker: Waker) -> WakerRegistered {
+    fn register_sleep(&mut self, deadline: Instant, id: u64, waker: Waker) -> Poll<()> {
         self.inner.register_sleep(deadline, id, waker)
     }
 

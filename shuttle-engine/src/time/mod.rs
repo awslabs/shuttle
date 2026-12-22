@@ -28,26 +28,6 @@ mod default_model;
 /// Frozen time model implementation
 pub mod frozen;
 
-/// Returns the current count of created timeout/sleep futures
-pub fn timer_count() -> u64 {
-    ExecutionState::with(|state| state.timer_id_counter)
-}
-
-/// A distribution of times which can be sampled
-pub trait TimeDistribution<D> {
-    /// Sample a duration from the given distribution
-    fn sample(&self) -> D;
-}
-
-/// Whether or not a waker was registered on call to `register_sleep`
-#[derive(Debug)]
-pub enum WakerRegistered {
-    /// Waker was registered (ie. caller can return `Poll::Pending`)
-    Registered,
-    /// Waker was not registered (ie. the time duration has elapsed)
-    NotRegistered,
-}
-
 /// The trait implemented by each TimeModel
 ///
 /// A model owns the clock and the registered timers, but never calls a timer's waker itself: Shuttle
@@ -65,13 +45,25 @@ pub trait TimeModel: std::fmt::Debug {
     /// Callback after each scheduling step to allow the TimeModel to update itself
     fn step(&mut self);
 
+    /// Whether [`TimeModel::step`] does anything. Shuttle asks once per execution, after
+    /// [`TimeModel::new_execution`], and doesn't call `step` during that execution if the answer is no,
+    /// which saves work at every scheduling point. Defaults to yes.
+    ///
+    /// This is not part of the public API, and may change or go away.
+    #[doc(hidden)]
+    fn needs_step(&self) -> bool {
+        true
+    }
+
     /// Used to create the TimeModel's Instant struct in functions like Instant::now()
     fn instant(&self) -> Instant;
 
-    /// Pauses the TimeModel
+    /// Pauses the clock, as tokio's `time::pause` does: until [`TimeModel::resume`], the clock no longer moves at
+    /// scheduling points, but still moves on [`TimeModel::advance`] and to the next deadline when no task can run.
+    /// Called by [`pause`]. A model whose clock doesn't move at scheduling points can ignore it.
     fn pause(&mut self);
 
-    /// Resumes the TimeModel
+    /// Undoes [`TimeModel::pause`]. Called by [`resume`].
     fn resume(&mut self);
 
     /// Manually advances the TimeModel's clock by a fixed amount
@@ -80,9 +72,12 @@ pub trait TimeModel: std::fmt::Debug {
     /// Callback for registering a sleep/timeout on the current task. It is up to the TimeModel
     /// implementation to determine when to wake the sleeping task.
     ///
+    /// Returns `Poll::Pending` if the waker was registered, or `Poll::Ready(())` if the deadline has
+    /// already elapsed, in which case the waker is not kept.
+    ///
     /// Re-registering an id replaces its deadline and waker. If the deadline has elapsed, any
-    /// existing registration for that id must be removed before returning `NotRegistered`.
-    fn register_sleep(&mut self, deadline: Instant, id: u64, waker: Waker) -> WakerRegistered;
+    /// existing registration for that id must be removed before returning `Poll::Ready(())`.
+    fn register_sleep(&mut self, deadline: Instant, id: u64, waker: Waker) -> Poll<()>;
 
     /// Removes a timer and releases its waker, if it is registered.
     ///
@@ -109,27 +104,21 @@ pub(crate) use default_model::DefaultTimeModel;
 
 /// Provides a reference to the current TimeModel for this execution.
 /// Uses `Rc::clone` so that ExecutionState isn't already borrowed when running most TimeModel methods
+///
+/// This is not part of the public API, and may change or go away: it is public only for Shuttle's own tests.
+#[doc(hidden)]
 #[track_caller]
 pub fn get_time_model() -> Rc<RefCell<dyn TimeModel>> {
     ExecutionState::with(|s| Rc::clone(&s.time_model))
 }
 
-/// Advances the clock by one scheduling step and wakes the timers that expire. Does nothing while no
-/// task is running: during cleanup, and while the scheduler wakes timers (whose wakers may reach a
-/// scheduling point).
+/// Advances the clock by one scheduling step and wakes the timers that expire. Does nothing if the time model
+/// doesn't need stepping (see [`TimeModel::needs_step`]), and while no task is running: during cleanup, and while
+/// the scheduler wakes timers (whose wakers may reach a scheduling point).
 pub(crate) fn step_time_model() {
-    step_time_model_if(|_| true);
-}
-
-/// Like [`step_time_model`], between two polls of a future task. Under Shuttle's default time model, whose clock
-/// doesn't move at scheduling points, this does nothing, so that async workloads don't pay for the step there.
-pub(crate) fn step_time_model_between_polls() {
-    step_time_model_if(|state| state.time_model_steps_between_polls);
-}
-
-fn step_time_model_if(condition: impl FnOnce(&ExecutionState) -> bool) {
     let Some(time_model) = ExecutionState::with(|state| {
-        (condition(state) && !state.in_cleanup() && !state.firing_timers).then(|| Rc::clone(&state.time_model))
+        (state.time_model_needs_step && !state.in_cleanup() && !state.firing_timers)
+            .then(|| Rc::clone(&state.time_model))
     }) else {
         return;
     };
@@ -160,6 +149,7 @@ pub(crate) const SIMULATED_EPOCH: std::time::Duration = std::time::Duration::fro
 
 /// A Shuttle Instant
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum Instant {
     /// Deterministically simulated clock time, represented by a Duration since an arbitrary epoch. The clock starts
     /// at the same instant in every execution, which is not the epoch itself.
@@ -185,10 +175,8 @@ impl Instant {
     /// Returns the amount of time elapsed from another instant to this one, or zero duration if that instant is later than
     /// this one.
     pub fn saturating_duration_since(&self, earlier: Instant) -> Duration {
-        {
-            self.checked_duration_since(earlier)
-                .unwrap_or(std::time::Duration::ZERO)
-        }
+        self.checked_duration_since(earlier)
+            .unwrap_or(std::time::Duration::ZERO)
     }
 
     /// Returns Some(t) where t is the time self + duration if t can be represented as Instant (which means it's inside the bounds
@@ -204,6 +192,17 @@ impl Instant {
     /// Returns an instant corresponding to “now”.
     pub fn now() -> Self {
         get_time_model().borrow().instant()
+    }
+
+    /// Returns `std` unchanged. This is tokio's `Instant::from_std`, for the tokio wrapper, whose `Instant` is this
+    /// type: under Shuttle, `std::time::Instant` becomes [`Instant`] too, so converting between the two is a no-op.
+    pub fn from_std(std: Instant) -> Instant {
+        std
+    }
+
+    /// Returns `self` unchanged. This is tokio's `Instant::into_std` (see [`Instant::from_std`]).
+    pub fn into_std(self) -> Instant {
+        self
     }
 
     /// Cast this instant to a simulated time represented by a std::time::Duration
@@ -301,7 +300,9 @@ impl PartialOrd for Instant {
 }
 
 /// Puts the current thread to sleep
-/// Behavior of this function depends on the TimeModel provided to Shuttle
+/// Behavior of this function depends on the TimeModel provided to Shuttle, except that a sleep of
+/// `Duration::ZERO` is always just a scheduling point, like `yield_now` but without its hint to the
+/// scheduler: it registers no timer, and the clock only moves as it does at any scheduling point.
 pub fn sleep(dur: Duration) {
     // A destructor can sleep while its task unwinds, or while the execution is torn down. Nothing wakes a sleeper
     // once the execution has finished, so these sleeps are just a scheduling point, as every sleep was before time
@@ -328,6 +329,25 @@ fn move_clock_to(deadline: Instant) {
         time_model.borrow_mut().advance(gap);
     }
     wake_expired_timers(&time_model);
+}
+
+/// Pauses the clock until [`resume`] or the end of the execution, as tokio's `time::pause` does: the clock stops
+/// moving at scheduling points, but still moves on [`advance`] and to the next deadline when no task can run. Under
+/// time models whose clock doesn't move at scheduling points, such as the default one, this changes nothing. Does
+/// nothing outside an execution.
+pub fn pause() {
+    with_time_model_if_running(|time_model| time_model.pause());
+}
+
+/// Undoes [`pause`]. Does nothing outside an execution.
+pub fn resume() {
+    with_time_model_if_running(|time_model| time_model.resume());
+}
+
+fn with_time_model_if_running(f: impl FnOnce(&mut dyn TimeModel)) {
+    if let Ok(time_model) = ExecutionState::try_with(|state| Rc::clone(&state.time_model)) {
+        f(&mut *time_model.borrow_mut());
+    }
 }
 
 /// Advances the current global time without putting the current thread to sleep
@@ -381,12 +401,21 @@ pub fn async_interval(period: Duration) -> Interval {
 /// # Panics
 ///
 /// Panics if `period` is zero.
+///
+/// To limit how often each interval ticks, set the environment variable `SHUTTLE_INTERVAL_TICKS` to the number of
+/// ticks. After that many, the interval never ticks again, as after [`Interval::disable`]. (Setting it to 0 means
+/// intervals never tick.)
 pub fn async_interval_at(start: Instant, period: Duration) -> Interval {
     assert!(period > Duration::ZERO, "`period` must be non-zero.");
+    let remaining_ticks = std::env::var("SHUTTLE_INTERVAL_TICKS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
     Interval {
         period,
         missed_tick_behavior: MissedTickBehavior::default(),
         sleep: async_sleep_until(start),
+        remaining_ticks,
     }
 }
 
@@ -408,6 +437,13 @@ impl Future for Sleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // A destructor can sleep while its task unwinds, or while the execution is torn down. The clock no longer
+        // moves then, so nothing would wake the sleeper: as `sleep` does, sleep for just a scheduling point, as every
+        // sleep did before time models.
+        if std::thread::panicking() || ExecutionState::with(|state| state.in_cleanup()) {
+            thread::switch();
+            return Poll::Ready(());
+        }
         let this = self.get_mut();
         this.armed = true;
         let result = this.register(cx.waker().clone());
@@ -418,10 +454,7 @@ impl Future for Sleep {
         } else {
             this.waker = Some(cx.waker().clone());
         }
-        match result {
-            WakerRegistered::Registered => Poll::Pending,
-            WakerRegistered::NotRegistered => Poll::Ready(()),
-        }
+        result
     }
 }
 
@@ -445,7 +478,7 @@ impl Sleep {
         this.deadline = deadline;
         this.armed = true;
         if let Some(waker) = this.waker.clone() {
-            if matches!(this.register(waker), WakerRegistered::NotRegistered) {
+            if this.register(waker).is_ready() {
                 // A reset to an elapsed deadline must wake a previously pending waiter. Do this
                 // after releasing the time-model borrow, as the waker may access the runtime.
                 this.waker.as_ref().unwrap().wake_by_ref();
@@ -453,7 +486,7 @@ impl Sleep {
         }
     }
 
-    fn register(&mut self, waker: Waker) -> WakerRegistered {
+    fn register(&mut self, waker: Waker) -> Poll<()> {
         let time_model = ExecutionState::with(|state| {
             assert!(
                 Arc::ptr_eq(&self.execution, &state.timer_context),
@@ -462,7 +495,7 @@ impl Sleep {
             Rc::clone(&state.time_model)
         });
         let result = time_model.borrow_mut().register_sleep(self.deadline, self.id, waker);
-        self.registered = matches!(&result, WakerRegistered::Registered);
+        self.registered = result.is_pending();
         result
     }
 
@@ -495,6 +528,8 @@ pub struct Interval {
     missed_tick_behavior: MissedTickBehavior,
     // Due at the next tick.
     sleep: Sleep,
+    // How many more ticks the interval may complete (see `async_interval_at`).
+    remaining_ticks: usize,
 }
 
 /// How an [`Interval`] schedules its next tick after it missed one, like tokio's `MissedTickBehavior`. A tick is missed
@@ -538,10 +573,14 @@ impl Interval {
 
     /// Polls for the next tick, returning the instant it was due at once it is.
     pub fn poll_tick(&mut self, cx: &mut Context<'_>) -> Poll<Instant> {
+        if self.remaining_ticks == 0 {
+            return Poll::Pending;
+        }
         let deadline = self.sleep.deadline();
         if Pin::new(&mut self.sleep).poll(cx).is_pending() {
             return Poll::Pending;
         }
+        self.remaining_ticks -= 1;
         let now = Instant::now();
         let next = if now > deadline.deadline_after(Duration::from_millis(5)) {
             self.missed_tick_behavior.next_deadline(deadline, now, self.period)
@@ -550,6 +589,13 @@ impl Interval {
         };
         Pin::new(&mut self.sleep).reset(next);
         Poll::Ready(deadline)
+    }
+
+    /// Disables the interval: it never ticks again, and its timer no longer moves the clock. This is not part of
+    /// tokio's API.
+    pub fn disable(&mut self) {
+        self.remaining_ticks = 0;
+        self.sleep.cancel();
     }
 
     /// Resets the interval so that its next tick is due one period from now.
@@ -583,10 +629,7 @@ where
 #[pin_project]
 #[derive(Debug)]
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct Timeout<F>
-where
-    F: Future,
-{
+pub struct Timeout<F> {
     #[pin]
     future: F,
     #[pin]
@@ -594,8 +637,15 @@ where
 }
 
 /// Elapsed time error variant
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Elapsed(());
+
+impl Elapsed {
+    /// Creates an `Elapsed`. This is not public in tokio; Shuttle exposes it so that wrappers can model timeouts.
+    pub fn new() -> Self {
+        Elapsed(())
+    }
+}
 
 impl std::fmt::Display for Elapsed {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

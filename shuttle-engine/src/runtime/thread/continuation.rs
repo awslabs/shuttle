@@ -1,6 +1,6 @@
 use crate::config::UNGRACEFUL_SHUTDOWN_CONFIG;
 use crate::runtime::execution::ExecutionState;
-use crate::time::{step_time_model, step_time_model_between_polls};
+use crate::time::step_time_model;
 use corosensei::Yielder;
 use corosensei::{stack::DefaultStack, Coroutine, CoroutineResult};
 use scoped_tls::scoped_thread_local;
@@ -500,7 +500,7 @@ pub(crate) fn switch_between_polls() -> bool {
         return true;
     }
     // A scheduling decision between polls is a step of the clock too, as at the end of `switch`.
-    step_time_model_between_polls();
+    step_time_model();
     false
 }
 

@@ -709,10 +709,13 @@ impl BatchSemaphore {
                     // doesn't change, and it would only block itself.
                     let task = waiter.task_id();
                     if !can_progress && Some(task) != me && s.try_get(task).is_some_and(|t| !t.finished()) {
-                        // Block this waiter: it cannot succeed (there are not
-                        // enough permits available); its `poll` would return
-                        // without resolving.
-                        s.get_mut(task).block(false);
+                        // Put this waiter back to sleep: it cannot succeed (there
+                        // are not enough permits available); its `poll` would
+                        // return without resolving. Sleeping rather than blocked,
+                        // as the task is waiting on a pending future, which other
+                        // wakers (a timeout, another `select` branch) can still
+                        // wake. A blocked task ignores them.
+                        s.get_mut(task).sleep();
                     }
                 }
             });

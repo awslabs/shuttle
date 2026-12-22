@@ -9,11 +9,6 @@ use tokio_test::task;
 use futures::FutureExt;
 use std::time::Duration;
 
-// TODO: The tests here are `ignore`d because they rely on pausing and manually advancing time,
-//       and thus fail as time is currently unsupported. However, they are good tests to have if
-//       we ever add time support, which is why they are not removed entirely.
-
-#[ignore]
 #[tokio::test(start_paused = true)]
 async fn usage() {
     let iter = vec![1, 2, 3].into_iter();
@@ -35,7 +30,6 @@ async fn usage() {
     assert_eq!(chunk_stream.next().await, Some(vec![4]));
 }
 
-#[ignore]
 #[tokio::test(start_paused = true)]
 async fn full_chunk_with_timeout() {
     let iter = vec![1, 2].into_iter();
@@ -64,7 +58,6 @@ async fn full_chunk_with_timeout() {
 }
 
 #[tokio::test]
-#[ignore]
 async fn real_time() {
     let iter = vec![1, 2, 3, 4].into_iter();
     let stream0 = stream::iter(iter);

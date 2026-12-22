@@ -599,8 +599,8 @@ pub struct ExecutionState {
     pub(crate) time_model: Rc<RefCell<dyn TimeModel>>,
     // Set while the scheduler wakes expired timers, when no task is running (see `FiringTimers`).
     pub(crate) firing_timers: bool,
-    // Whether the time model steps between two polls of a future task (see `step_time_model_between_polls`).
-    pub(crate) time_model_steps_between_polls: bool,
+    // Whether Shuttle steps the time model at scheduling points (see `TimeModel::needs_step`).
+    pub(crate) time_model_needs_step: bool,
 }
 
 impl std::fmt::Debug for ExecutionState {
@@ -875,7 +875,7 @@ impl ExecutionState {
             let is_global = tracing::dispatcher::get_default(|nested| !nested.is::<NoSubscriber>());
             (dispatch.clone(), is_global.then_some(dispatch as *const _))
         });
-        let time_model_steps_between_polls = !time_model.borrow().sleep_is_a_scheduling_point();
+        let time_model_needs_step = time_model.borrow().needs_step();
         Self {
             config,
             tasks: SmallVec::new(),
@@ -901,7 +901,7 @@ impl ExecutionState {
             timer_id_counter: 0,
             timer_context: Arc::new(()),
             firing_timers: false,
-            time_model_steps_between_polls,
+            time_model_needs_step,
         }
     }
 
