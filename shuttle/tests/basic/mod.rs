@@ -28,3 +28,5 @@ mod time;
 mod timeout;
 mod tracing;
 mod uncontrolled_nondeterminism;
+#[cfg(feature = "weak-memory")]
+mod weak_memory;
