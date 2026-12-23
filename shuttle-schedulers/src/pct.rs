@@ -7,6 +7,7 @@ use shuttle_engine::scheduler::data::random::RandomDataSource;
 use shuttle_engine::scheduler::data::DataSource;
 use shuttle_engine::scheduler::{Schedule, Scheduler};
 use shuttle_engine::seed_from_env;
+use shuttle_engine::ShuttleConfig;
 use std::collections::{HashMap, HashSet};
 
 /// A scheduler that implements the Probabilistic Concurrency Testing (PCT) algorithm.
@@ -43,9 +44,12 @@ impl PctScheduler {
     ///
     /// If the `SHUTTLE_RANDOM_SEED` environment variable is set, then that seed will be used instead.
     pub fn new_from_seed(seed: u64, max_depth: usize, max_iterations: usize) -> Self {
-        assert!(max_depth > 0);
+        Self::seeded(seed_from_env(seed), max_depth, max_iterations)
+    }
 
-        let seed = seed_from_env(seed);
+    /// A `PctScheduler` that starts from exactly `seed`.
+    fn seeded(seed: u64, max_depth: usize, max_iterations: usize) -> Self {
+        assert!(max_depth > 0);
 
         let rng = Pcg64Mcg::seed_from_u64(seed);
 
@@ -65,6 +69,14 @@ impl PctScheduler {
 }
 
 impl Scheduler for PctScheduler {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::seeded(
+            config.random_seed.unwrap_or_else(|| OsRng.next_u64()),
+            config.pct_max_depth.unwrap_or(3),
+            config.iterations.unwrap_or(usize::MAX),
+        )
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         if self.iterations >= self.max_iterations {
             return None;

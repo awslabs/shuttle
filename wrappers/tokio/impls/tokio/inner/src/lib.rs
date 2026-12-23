@@ -6,8 +6,8 @@
 //!
 //! [`tokio`]: <https://crates.io/crates/tokio>
 
-use shuttle::scheduler::{PctScheduler, RandomScheduler};
-use shuttle::{PortfolioRunner, Runner};
+use shuttle::scheduler::RandomScheduler;
+use shuttle::Runner;
 use std::panic;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
@@ -80,7 +80,9 @@ where
 ///
 /// This function also initializes a tracing subscriber, if none has been set yet.
 ///
-/// The following environment variables influence Shuttle execution:
+/// The following keys of the configuration influence Shuttle execution. Each can be set with an
+/// environment variable, as below, or with the matching key (`iterations`, `timeout_secs`, ...) in
+/// `shuttle.toml`; see [`shuttle::ShuttleConfig`]. Its other keys, such as `max_steps`, apply too.
 /// - `SHUTTLE_ITERATIONS` sets the number of iterations to run, overriding whatever default is set
 ///   in the test itself.
 /// - `SHUTTLE_TIMEOUT_SECS` sets a time limit (in seconds) to run each test for. If set this will
@@ -88,9 +90,9 @@ where
 ///   test as many times as possible within the given timeout.
 /// - `SHUTTLE_PCT_MAX_DEPTH` sets the maximum depth parameter of the PCT scheduler, overriding the
 ///   default value 3.
-/// - `SHUTTLE_SCHEDULER` sets the scheduler that Shuttle uses.  The value can be either `PCT` (for the
-///   PCT scheduler), or `PORTFOLIO` (which runs PCT and random in parallel).  Any other value (or if
-///   the variable is not defined) causes Shuttle to use the random scheduler.
+/// - `SHUTTLE_SCHEDULER` sets the scheduler that Shuttle uses: `URW` (the default), `RANDOM`, `PCT`,
+///   `DFS`, `ROUND_ROBIN`, or `PORTFOLIO` (which runs PCT and random in parallel), in any case. Any
+///   other value is an error.
 /// - `SHUTTLE_INTERVAL_TICKS` sets the max number of ticks each `Interval` generates.  If the variable
 ///   not defined, the value defaults to `usize::MAX` (essentially, each Interval will generate ticks
 ///   forever).  Setting the value to 0 means Intervals don't generate any ticks.
@@ -102,72 +104,28 @@ where
 // TODO: Remove. It's around due to the volume of code still using it and due to `shuttle_tokio::test` being built on it.
 #[deprecated = "`check` is going to be moved out of shuttle-tokio-impl-inner. Removing it will not be treated as a breaking change."]
 #[doc(hidden)]
-pub fn check<F>(f: F, mut config: shuttle::Config, max_iterations: usize)
+pub fn check<F>(f: F, config: shuttle::Config, max_iterations: usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    match std::env::var("SHUTTLE_HIDE_TRACE").as_ref().map(String::as_str) {
-        Ok("true" | "1") => {
-            _ = tracing_subscriber::fmt::Subscriber::builder()
-                .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-                .with_writer(std::io::sink)
-                .finish()
-                .try_init();
-        }
-        _ => _ = tracing_subscriber::fmt::try_init(),
-    }
+    let mut shuttle_config = shuttle::ShuttleConfig::default();
+    shuttle_config.runner = config;
+    let config = shuttle_config.with_env_overrides();
 
-    if let Ok(path) = std::env::var("SHUTTLE_TRACE_FILE") {
-        // Don't spew the schedule out; it's already in a file!
-        config.failure_persistence = shuttle::FailurePersistence::None;
-
-        let scheduler = shuttle::scheduler::ReplayScheduler::new_from_file(path).expect("could not read schedule file");
-        let runner = shuttle::Runner::new(scheduler, config);
-        runner.run(f);
+    if config.hide_trace {
+        _ = tracing_subscriber::fmt::Subscriber::builder()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::sink)
+            .finish()
+            .try_init();
     } else {
-        if let Ok(path) = std::env::var("SHUTTLE_TRACE_DIR") {
-            config.failure_persistence = shuttle::FailurePersistence::File(Some(std::path::PathBuf::from(path)));
-        }
-
-        let max_iterations = if let Some(timeout) = std::env::var("SHUTTLE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            config.max_time = Some(std::time::Duration::from_secs(timeout));
-            usize::MAX
-        } else {
-            std::env::var("SHUTTLE_ITERATIONS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(max_iterations)
-        };
-
-        let max_depth = std::env::var("SHUTTLE_PCT_MAX_DEPTH")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(3);
-
-        match std::env::var("SHUTTLE_SCHEDULER") {
-            Ok(s) if s == "PORTFOLIO" => {
-                let mut runner = PortfolioRunner::new(true, config);
-                runner.add(RandomScheduler::new(max_iterations));
-                runner.add(PctScheduler::new(max_depth, max_iterations));
-                runner.run(f);
-            }
-            Ok(s) if s == "PCT" => {
-                let scheduler = PctScheduler::new(max_depth, max_iterations);
-                std::thread::spawn(|| Runner::new(scheduler, config).run(f))
-                    .join()
-                    .unwrap_or_else(|e| panic::resume_unwind(e));
-            }
-            _ => {
-                let scheduler = RandomScheduler::new(max_iterations);
-                std::thread::spawn(|| Runner::new(scheduler, config).run(f))
-                    .join()
-                    .unwrap_or_else(|e| panic::resume_unwind(e));
-            }
-        }
+        _ = tracing_subscriber::fmt::try_init();
     }
+
+    // Run on a new thread, and pass panics on.
+    std::thread::spawn(move || shuttle::check_with_config(f, config, rand::random(), max_iterations))
+        .join()
+        .unwrap_or_else(|e| panic::resume_unwind(e));
 }
 
 /// Run the given function under a scheduler that checks whether the function

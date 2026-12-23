@@ -3,6 +3,7 @@ use shuttle_engine::scheduler::data::random::RandomDataSource;
 use shuttle_engine::scheduler::data::DataSource;
 use shuttle_engine::scheduler::serialization::deserialize_schedule;
 use shuttle_engine::scheduler::{Schedule, ScheduleStep, Scheduler};
+use shuttle_engine::ShuttleConfig;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
@@ -67,6 +68,14 @@ impl ReplayScheduler {
 }
 
 impl Scheduler for ReplayScheduler {
+    fn build(config: &ShuttleConfig) -> Self {
+        let path = config
+            .trace_file
+            .as_ref()
+            .expect("building a ReplayScheduler needs `trace_file`");
+        Self::new_from_file(path).expect("could not read schedule file")
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         if self.started {
             None

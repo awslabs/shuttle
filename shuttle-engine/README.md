@@ -18,7 +18,8 @@ This crate holds the machinery that executes and controls a Shuttle test:
   built-in schedulers themselves live in
   [shuttle-schedulers](https://crates.io/crates/shuttle-schedulers).
 * `config` — `Config` and the associated knobs (`MaxSteps`, `FailurePersistence`,
-  `UngracefulShutdownConfig`, ...).
+  `UngracefulShutdownConfig`, ...), and `config()`, the `Config` read from a `shuttle.toml` file
+  and `SHUTTLE_*` environment variables.
 * `future` — the async primitives underpinning Shuttle's executor, including `BatchSemaphore`.
 * `current`, `hint`, `sync_types`, `thread_support` — the supporting APIs that
   [shuttle-std](https://crates.io/crates/shuttle-std) builds its `std` mirrors on top of.
