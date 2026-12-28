@@ -28,3 +28,4 @@ mod time;
 mod timeout;
 mod tracing;
 mod uncontrolled_nondeterminism;
+mod unsafe_cell;
