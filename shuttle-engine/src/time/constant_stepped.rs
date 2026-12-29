@@ -39,6 +39,16 @@ impl ConstantSteppedTimeModel {
             paused: false,
         }
     }
+
+    /// The earliest registered deadline, if any timer is registered.
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Duration> {
+        self.waiters.first_key_value().map(|(key, _)| key.deadline)
+    }
+
+    /// The number of registered timers.
+    pub(crate) fn timer_count(&self) -> usize {
+        self.waiters.len()
+    }
 }
 
 impl TimeModel for ConstantSteppedTimeModel {

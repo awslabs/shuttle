@@ -5,7 +5,8 @@
 //! How time passes depends on the [`TimeModel`] of the test. Under the default one, which [`Runner::new`](crate::Runner::new)
 //! and the `check_*` functions use, `thread::sleep` is a single scheduling point, as before Shuttle modelled time, and
 //! moves the clock forward to the sleep's deadline once the thread continues. [`frozen::FrozenTimeModel`] and
-//! [`constant_stepped::ConstantSteppedTimeModel`] can be chosen with `Runner::new_with_time_model`.
+//! [`constant_stepped::ConstantSteppedTimeModel`] and [`randomly_stepped::RandomlySteppedTimeModel`] can be chosen with
+//! `Runner::new_with_time_model`.
 
 use std::cmp::Ordering;
 use std::future::Future;
@@ -27,6 +28,8 @@ pub mod constant_stepped;
 mod default_model;
 /// Frozen time model implementation
 pub mod frozen;
+/// Randomly stepped time model implementation
+pub mod randomly_stepped;
 
 /// The trait implemented by each TimeModel
 ///
