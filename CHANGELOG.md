@@ -1,3 +1,7 @@
+# Unreleased
+
+* Expose `shuttle_engine::hint` as `shuttle_std::hint` so `spin_loop` yields to the Shuttle scheduler. (#331)
+
 # 0.9.12 (December 11, 2026)
 
 * Fix the false deadlocks of 0.9.11 when a poll takes a blocking lock. Since #478, a task's wake is consumed when its poll starts. 0.9.11 also consumed it when the poll of a `block_on` inside another poll started, and every blocking `Mutex::lock` and `RwLock` acquire inside a poll is such a `block_on`. So when a wake reached a task during a poll, and the poll then took a blocking lock, the lock's `block_on` consumed the wake. The outer poll returned `Pending`, the task slept, and Shuttle reported a deadlock that tokio can't have. Now only the task's outermost poll consumes its wake. (#481)
