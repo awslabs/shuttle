@@ -5,7 +5,8 @@
 //! How time passes depends on the [`TimeModel`] of the test. Under the default one, which [`Runner::new`](crate::Runner::new)
 //! and the `check_*` functions use, `thread::sleep` is a single scheduling point, as before Shuttle modelled time, and
 //! moves the clock forward to the sleep's deadline once the thread continues. [`frozen::FrozenTimeModel`] and
-//! [`constant_stepped::ConstantSteppedTimeModel`] can be chosen with `Runner::new_with_time_model`.
+//! [`constant_stepped::ConstantSteppedTimeModel`] and [`randomly_stepped::RandomlySteppedTimeModel`] can be chosen with
+//! `Runner::new_with_time_model`.
 
 use std::cmp::Ordering;
 use std::future::Future;
@@ -17,6 +18,7 @@ use std::pin::Pin;
 
 use std::task::{Context, Poll, Waker};
 
+use crate::config::ShuttleConfig;
 use crate::runtime::execution::ExecutionState;
 
 use crate::runtime::thread;
@@ -26,6 +28,8 @@ pub mod constant_stepped;
 mod default_model;
 /// Frozen time model implementation
 pub mod frozen;
+/// Randomly stepped time model implementation
+pub mod randomly_stepped;
 
 /// The trait implemented by each TimeModel
 ///
@@ -96,6 +100,19 @@ pub trait TimeModel: std::fmt::Debug {
     #[doc(hidden)]
     fn sleep_is_a_scheduling_point(&self) -> bool {
         false
+    }
+    /// Build this time model from the global configuration, as
+    /// [`Scheduler::build`](crate::scheduler::Scheduler::build) builds a scheduler. Settings that no field
+    /// of `ShuttleConfig` covers can be read with [`ShuttleConfig::time_model_arg`].
+    ///
+    /// # Panics
+    ///
+    /// The default implementation panics, for time models that can't be built from a configuration.
+    fn build(_config: &ShuttleConfig) -> Self
+    where
+        Self: Sized,
+    {
+        panic!("{} can't be built from a ShuttleConfig", std::any::type_name::<Self>())
     }
 }
 

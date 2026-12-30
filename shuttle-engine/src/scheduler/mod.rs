@@ -1,4 +1,5 @@
 //! Core scheduling types: the `Scheduler` trait, `Schedule`, and supporting data structures.
+use crate::config::ShuttleConfig;
 use std::fmt::Debug;
 
 pub mod data;
@@ -98,6 +99,19 @@ pub trait Scheduler {
 
     /// Choose the next u64 value to return to the currently running task.
     fn next_u64(&mut self) -> u64;
+
+    /// Build this scheduler from the global configuration. Settings that no field of
+    /// `ShuttleConfig` covers can be read with [`ShuttleConfig::scheduler_arg`].
+    ///
+    /// # Panics
+    ///
+    /// The default implementation panics, for schedulers that can't be built from a configuration.
+    fn build(_config: &ShuttleConfig) -> Self
+    where
+        Self: Sized,
+    {
+        panic!("{} can't be built from a ShuttleConfig", std::any::type_name::<Self>())
+    }
 }
 
 impl Scheduler for Box<dyn Scheduler + Send> {

@@ -7,6 +7,7 @@ use shuttle_engine::scheduler::data::random::RandomDataSource;
 use shuttle_engine::scheduler::data::DataSource;
 use shuttle_engine::scheduler::{Schedule, Scheduler};
 use shuttle_engine::seed_from_env;
+use shuttle_engine::ShuttleConfig;
 use std::collections::{HashMap, HashSet};
 use tracing::{trace, warn};
 
@@ -65,8 +66,11 @@ impl UrwRandomScheduler {
     /// Two UniformRandomSchedulers initialized with the same seed will make the same scheduling decisions when executing the same workloads.
     /// If the `SHUTTLE_RANDOM_SEED` environment variable is set, then that seed will be used instead.
     pub fn new_from_seed(seed: u64, max_iterations: usize) -> Self {
-        let seed = seed_from_env(seed);
+        Self::seeded(seed_from_env(seed), max_iterations)
+    }
 
+    /// A `UrwRandomScheduler` that starts from exactly `seed`.
+    fn seeded(seed: u64, max_iterations: usize) -> Self {
         let rng = Pcg64Mcg::seed_from_u64(seed);
 
         Self {
@@ -170,6 +174,13 @@ impl UrwRandomScheduler {
 }
 
 impl Scheduler for UrwRandomScheduler {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::seeded(
+            config.random_seed.unwrap_or_else(|| OsRng.next_u64()),
+            config.iterations.unwrap_or(usize::MAX),
+        )
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         if self.iterations >= self.max_iterations {
             self.signature_event_counts.clear();

@@ -2,6 +2,7 @@ use shuttle_engine::runtime::task::{Task, TaskId};
 use shuttle_engine::scheduler::data::random::RandomDataSource;
 use shuttle_engine::scheduler::data::DataSource;
 use shuttle_engine::scheduler::{Schedule, Scheduler};
+use shuttle_engine::ShuttleConfig;
 
 /// A round robin scheduler that chooses the next available runnable task at each context switch.
 #[derive(Debug)]
@@ -24,6 +25,10 @@ impl RoundRobinScheduler {
 }
 
 impl Scheduler for RoundRobinScheduler {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::new(config.iterations.unwrap_or(usize::MAX))
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         if self.iterations < self.max_iterations {
             self.iterations += 1;

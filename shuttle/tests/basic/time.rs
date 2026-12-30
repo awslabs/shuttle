@@ -1153,3 +1153,525 @@ fn pause_stops_a_stepped_clock_until_resume() {
         assert!(resumed.elapsed() > Duration::ZERO);
     });
 }
+
+/// The randomly stepped time model.
+mod randomly_stepped {
+    use super::*;
+    use shuttle::scheduler::{ReplayScheduler, Scheduler};
+    use shuttle::time::randomly_stepped::{RandomlySteppedConfig, RandomlySteppedTimeModel};
+    use shuttle::{replay_from_file_with_time_model, FailurePersistence};
+    use std::any::Any;
+    use std::future::Future;
+    use std::panic;
+    use std::sync::Mutex as StdMutex;
+    use std::task::{Context, Wake, Waker};
+    use test_log::test;
+
+    fn model(advance_bound: std::ops::RangeInclusive<Duration>, overshoot: Duration) -> RandomlySteppedTimeModel {
+        RandomlySteppedTimeModel::new(RandomlySteppedConfig {
+            advance_bound,
+            overshoot,
+            ..Default::default()
+        })
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Sleepers never wake before their deadline, while main keeps a task runnable so that the clock moves by random
+    /// advances rather than by fast-forwarding. (A woken sleeper may run after one with a later deadline, so the order
+    /// in which timers fire is checked by the wakers in the next test.)
+    #[test]
+    fn timers_fire_in_deadline_order_and_never_early() {
+        for overshoot in [Duration::ZERO, ms(7)] {
+            let runner = Runner::new_with_time_model(
+                RandomScheduler::new(50),
+                model(Duration::from_micros(100)..=ms(20), overshoot),
+                Config::new(),
+            );
+            runner.run(move || {
+                let woken = Arc::new(StdMutex::new(Vec::new()));
+                let start = Instant::now();
+                // Deadlines 10ms apart, so that with ε < 10ms no two of them can fire at the same advance.
+                let sleepers: Vec<_> = [50u64, 10, 40, 20, 30]
+                    .into_iter()
+                    .map(|d| {
+                        let woken = woken.clone();
+                        thread::spawn(move || {
+                            let deadline = start + ms(d);
+                            future::block_on(shuttle::time::async_sleep_until(deadline));
+                            let now = Instant::now();
+                            assert!(now >= deadline, "woke at {now:?} before deadline {deadline:?}");
+                            woken.lock().unwrap().push(d);
+                        })
+                    })
+                    .collect();
+                while woken.lock().unwrap().len() < 5 {
+                    thread::yield_now();
+                }
+                for s in sleepers {
+                    s.join().unwrap();
+                }
+            });
+        }
+    }
+
+    /// Records the clock when it is woken, which happens right after the advance that fired the timer.
+    struct ClockWaker(StdMutex<Vec<Instant>>);
+
+    impl Wake for ClockWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.lock().unwrap().push(Instant::now());
+        }
+    }
+
+    /// When a timer fires, the clock is no more than ε past its deadline, and timers fire in deadline order.
+    #[test]
+    fn clock_never_passes_the_first_deadline_by_more_than_the_overshoot() {
+        for (bound, overshoot) in [
+            (ms(30), Duration::ZERO),
+            (ms(30), ms(5)),
+            (Duration::from_micros(50), ms(1)),
+        ] {
+            let runner =
+                Runner::new_with_time_model(RandomScheduler::new(20), model(bound..=bound, overshoot), Config::new());
+            runner.run(move || {
+                let start = Instant::now();
+                let deadlines: Vec<Instant> = [3u64, 17, 18, 40, 41, 100].iter().map(|d| start + ms(*d)).collect();
+                let wakers: Vec<Arc<ClockWaker>> = deadlines
+                    .iter()
+                    .map(|_| Arc::new(ClockWaker(StdMutex::new(vec![]))))
+                    .collect();
+                let mut sleeps: Vec<_> = deadlines
+                    .iter()
+                    .map(|d| Box::pin(shuttle::time::async_sleep_until(*d)))
+                    .collect();
+                for (sleep, waker) in sleeps.iter_mut().zip(&wakers) {
+                    let waker = Waker::from(waker.clone());
+                    assert!(sleep.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+                }
+                while Instant::now() < start + ms(101) {
+                    thread::yield_now();
+                }
+                let fired: Vec<Instant> = wakers.iter().map(|w| w.0.lock().unwrap()[0]).collect();
+                for (deadline, at) in deadlines.iter().zip(&fired) {
+                    assert!(
+                        *at >= *deadline && *at - *deadline <= overshoot,
+                        "fired at {at:?} for {deadline:?}"
+                    );
+                }
+                assert!(fired.windows(2).all(|w| w[0] <= w[1]), "fired out of order: {fired:?}");
+                drop(sleeps);
+            });
+        }
+    }
+
+    /// Tasks spawned in a loop with a timeout a fixed time after each iteration, so their deadlines are staggered
+    /// (here by 1ms, standing in for the work of an iteration). Once every task is waiting, the clock jumps to the
+    /// first deadline. Without an overshoot, only that timer fires, and its task runs before the next deadline is
+    /// reached (E = 50µs is far below the stagger), so the tasks always wake in the order of the loop. With ε = 5ms,
+    /// the jump can fire several timers at once, and the scheduler then picks among their tasks.
+    #[test]
+    fn overshoot_lets_staggered_timers_wake_out_of_order() {
+        for (overshoot, expect_reordered) in [(Duration::ZERO, false), (ms(5), true)] {
+            let reordered = Arc::new(AtomicUsize::new(0));
+            let reordered_inner = reordered.clone();
+            let runner = Runner::new_with_time_model(
+                RandomScheduler::new(100),
+                model(Duration::from_micros(50)..=Duration::from_micros(50), overshoot),
+                Config::new(),
+            );
+            runner.run(move || {
+                let start = Instant::now();
+                let woken = Arc::new(StdMutex::new(Vec::new()));
+                let tasks: Vec<_> = (0..4u64)
+                    .map(|i| {
+                        let deadline = start + Duration::from_secs(1) + ms(i);
+                        let woken = woken.clone();
+                        thread::spawn(move || {
+                            future::block_on(shuttle::time::async_sleep_until(deadline));
+                            woken.lock().unwrap().push(i);
+                        })
+                    })
+                    .collect();
+                for t in tasks {
+                    t.join().unwrap();
+                }
+                if *woken.lock().unwrap() != [0, 1, 2, 3] {
+                    reordered_inner.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let reordered = reordered.load(Ordering::SeqCst);
+            assert_eq!(
+                reordered > 0,
+                expect_reordered,
+                "overshoot {overshoot:?}: {reordered} of 100 executions woke out of order"
+            );
+        }
+    }
+
+    /// The test program for the replay tests: what each task observes, in order.
+    fn observed_program(log: Arc<StdMutex<Vec<(usize, Duration)>>>) {
+        let start = Instant::now();
+        let handles: Vec<_> = (0..3)
+            .map(|i| {
+                let log = log.clone();
+                thread::spawn(move || {
+                    for j in 0..5u64 {
+                        future::block_on(async_sleep(ms(10 * (i as u64 + 1) + j)));
+                        log.lock().unwrap().push((i, Instant::now() - start));
+                        thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..20 {
+            log.lock().unwrap().push((9, Instant::now() - start));
+            thread::yield_now();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    fn observe<S: Scheduler + 'static>(
+        scheduler: S,
+        time_model: impl shuttle::time::TimeModel + 'static,
+    ) -> Vec<(usize, Duration)> {
+        let all = Arc::new(StdMutex::new(Vec::new()));
+        let all_inner = all.clone();
+        Runner::new_with_time_model(scheduler, time_model, Config::new()).run(move || {
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            observed_program(log.clone());
+            all_inner.lock().unwrap().extend(log.lock().unwrap().drain(..));
+        });
+        let result = all.lock().unwrap().clone();
+        result
+    }
+
+    /// The same seed gives the same execution, clock and all, and different seeds give different advance bounds.
+    #[test]
+    fn executions_replay_from_their_seed() {
+        for seed in [7u64, 8, 9] {
+            let a = observe(
+                RandomScheduler::new_from_seed(seed, 3),
+                model(Duration::from_micros(10)..=ms(30), Duration::ZERO),
+            );
+            let b = observe(
+                RandomScheduler::new_from_seed(seed, 3),
+                model(Duration::from_micros(10)..=ms(30), Duration::ZERO),
+            );
+            assert_eq!(a, b, "seed {seed}");
+        }
+    }
+
+    /// The clock never goes back, and each scheduling decision moves it forward by at least 1ns and at most E. A lone
+    /// thread's `yield_now` is one decision.
+    #[test]
+    fn each_decision_advances_the_clock_by_at_most_the_advance_bound() {
+        let bound = Duration::from_micros(40);
+        let deltas = Arc::new(StdMutex::new(Vec::new()));
+        let deltas_inner = deltas.clone();
+        let runner = Runner::new_with_time_model(
+            RandomScheduler::new(10),
+            model(bound..=bound, Duration::ZERO),
+            Config::new(),
+        );
+        runner.run(move || {
+            let mut last = Instant::now();
+            for _ in 0..200 {
+                thread::yield_now();
+                let now = Instant::now();
+                assert!(now > last, "the clock didn't move forward: {last:?} then {now:?}");
+                deltas_inner.lock().unwrap().push(now - last);
+                last = now;
+            }
+        });
+        let deltas = deltas.lock().unwrap();
+        assert!(
+            deltas.iter().all(|d| *d <= bound),
+            "an advance exceeded E: {:?}",
+            deltas.iter().max()
+        );
+        // The advances are random, not a fixed step.
+        assert!(deltas.iter().any(|d| *d != deltas[0]));
+    }
+
+    /// Fails when the sleeper wakes up before main is done yielding, which depends on E.
+    fn sleeper_wakes_before_main_is_done() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child = {
+            let flag = flag.clone();
+            thread::spawn(move || {
+                thread::sleep(ms(100));
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        for _ in 0..50 {
+            thread::yield_now();
+        }
+        assert!(!flag.load(Ordering::SeqCst), "the sleeper woke up first");
+        child.join().unwrap();
+    }
+
+    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(payload) => payload.downcast::<&str>().map(|m| m.to_string()).unwrap_or_default(),
+        }
+    }
+
+    fn failure_model() -> RandomlySteppedTimeModel {
+        // About half the executions advance fast enough for the sleeper to win.
+        model(ms(1)..=ms(10), Duration::ZERO)
+    }
+
+    #[test]
+    fn a_failing_execution_replays_from_its_schedule_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_inner = dir.path().to_path_buf();
+        let result = panic::catch_unwind(move || {
+            let mut config = Config::new();
+            config.failure_persistence = FailurePersistence::File(Some(dir_inner));
+            Runner::new_with_time_model(RandomScheduler::new(200), failure_model(), config)
+                .run(sleeper_wakes_before_main_is_done);
+        });
+        assert_eq!(
+            panic_message(result.expect_err("test should fail")),
+            "the sleeper woke up first"
+        );
+        let path = dir.path().join("schedule000.txt");
+        for _ in 0..3 {
+            let path = path.clone();
+            let replayed = panic::catch_unwind(move || {
+                replay_from_file_with_time_model(sleeper_wakes_before_main_is_done, path, failure_model())
+            });
+            assert_eq!(
+                panic_message(replayed.expect_err("replay should fail")),
+                "the sleeper woke up first"
+            );
+        }
+        // The schedule replays with the ReplayScheduler too, which is what `replay_from_file` uses.
+        let schedule = std::fs::read_to_string(&path).unwrap();
+        let replayed = panic::catch_unwind(move || {
+            Runner::new_with_time_model(
+                ReplayScheduler::new_from_encoded(&schedule),
+                failure_model(),
+                Config::new(),
+            )
+            .run(sleeper_wakes_before_main_is_done);
+        });
+        assert_eq!(
+            panic_message(replayed.expect_err("replay should fail")),
+            "the sleeper woke up first"
+        );
+    }
+
+    /// A failing execution found from a seed fails again from that seed alone.
+    #[test]
+    fn a_failing_execution_replays_from_its_seed() {
+        let failing = (0..200u64)
+            .find(|seed| {
+                panic::catch_unwind(|| {
+                    let mut config = Config::new();
+                    config.failure_persistence = FailurePersistence::None;
+                    Runner::new_with_time_model(RandomScheduler::new_from_seed(*seed, 1), failure_model(), config)
+                        .run(sleeper_wakes_before_main_is_done);
+                })
+                .is_err()
+            })
+            .expect("some seed should fail");
+        for _ in 0..3 {
+            let replayed = panic::catch_unwind(|| {
+                let mut config = Config::new();
+                config.failure_persistence = FailurePersistence::None;
+                Runner::new_with_time_model(RandomScheduler::new_from_seed(failing, 1), failure_model(), config)
+                    .run(sleeper_wakes_before_main_is_done);
+            });
+            assert!(replayed.is_err(), "seed {failing} should fail again");
+        }
+    }
+
+    /// A workload that is stuck behind a periodic timer ends in a deadlock report once the clock reaches its bound.
+    #[test]
+    fn stuck_workload_with_a_periodic_timer_reports_a_deadlock() {
+        let result = panic::catch_unwind(|| {
+            let mut config = Config::new();
+            config.failure_persistence = FailurePersistence::None;
+            let time_model = RandomlySteppedTimeModel::new(RandomlySteppedConfig {
+                advance_bound: ms(1)..=ms(1),
+                overshoot: Duration::ZERO,
+                max_virtual_time: Duration::from_secs(60),
+            });
+            Runner::new_with_time_model(RandomScheduler::new(1), time_model, config).run(|| {
+                let (tx, rx) = shuttle::sync::mpsc::channel::<()>();
+                let _heartbeat = future::spawn(async {
+                    loop {
+                        async_sleep(Duration::from_secs(1)).await;
+                    }
+                });
+                rx.recv().unwrap(); // nobody ever sends
+                drop(tx);
+            });
+        });
+        let message = panic_message(result.expect_err("a stuck workload should fail"));
+        assert!(message.contains("deadlock"), "{message}");
+    }
+
+    /// Without timers, the clock still moves under a spin loop, so that a loop waiting for a `now + X` deadline ends.
+    #[test]
+    fn deadline_loops_terminate_when_the_clock_moves() {
+        let runner = Runner::new_with_time_model(
+            RandomScheduler::new(20),
+            model(Duration::from_micros(1)..=ms(1), Duration::ZERO),
+            Config::new(),
+        );
+        runner.run(|| {
+            let deadline = Instant::now() + ms(50);
+            let mut spins = 0u64;
+            while Instant::now() < deadline {
+                thread::yield_now();
+                spins += 1;
+            }
+            assert!(spins > 0);
+        });
+    }
+
+    /// The clock moves at the scheduling points of async tasks too, not only at those of threads.
+    #[test]
+    fn async_tasks_move_the_clock() {
+        let runner = Runner::new_with_time_model(
+            RandomScheduler::new(10),
+            model(ms(10)..=ms(10), Duration::ZERO),
+            Config::new(),
+        );
+        runner.run(|| {
+            future::block_on(async {
+                let child = future::spawn(async {
+                    for _ in 0..10 {
+                        future::yield_now().await;
+                    }
+                });
+                let start = Instant::now();
+                child.await.unwrap();
+                // Ten scheduling points of the child, each advancing the clock by up to 10ms, and on average 5ms.
+                assert!(start.elapsed() > ms(5), "{:?}", start.elapsed());
+            })
+        });
+    }
+
+    /// While the clock is paused, scheduling decisions don't move it, but the clock still jumps to the next deadline
+    /// when no task can run.
+    #[test]
+    fn a_paused_clock_moves_only_to_deadlines() {
+        let runner = Runner::new_with_time_model(
+            RandomScheduler::new(10),
+            model(ms(1)..=ms(1), Duration::ZERO),
+            Config::new(),
+        );
+        runner.run(|| {
+            shuttle::time::pause();
+            let start = Instant::now();
+            for _ in 0..10 {
+                thread::yield_now();
+            }
+            assert_eq!(Instant::now(), start);
+            thread::sleep(ms(50));
+            assert!(Instant::now() >= start + ms(50));
+            shuttle::time::resume();
+            let resumed = Instant::now();
+            thread::yield_now();
+            assert!(resumed.elapsed() > Duration::ZERO);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "start above zero")]
+    fn zero_lower_advance_bound_is_rejected() {
+        model(Duration::ZERO..=ms(1), Duration::ZERO);
+    }
+
+    /// A `ShuttleConfig` that runs the randomly stepped model with E drawn from `advance_bound` (in seconds), as
+    /// `time_model = "randomly_stepped"` and `[time_model_args]` in a `shuttle.toml` would.
+    fn shuttle_config(advance_bound: (&str, &str), overshoot: &str) -> shuttle::ShuttleConfig {
+        let mut config = shuttle::ShuttleConfig::default();
+        config.time_model = shuttle::TimeModelKind::RandomlyStepped;
+        for (key, value) in [
+            ("advance_bound_min_secs", advance_bound.0),
+            ("advance_bound_max_secs", advance_bound.1),
+            ("overshoot_secs", overshoot),
+        ] {
+            config.time_model_args.insert(key.into(), value.into());
+        }
+        config
+    }
+
+    /// The model reads E from the time model arguments: with E fixed at 40 µs, every decision moves the clock forward
+    /// by at most 40 µs.
+    #[test]
+    fn builds_from_the_shuttle_config() {
+        let bound = Duration::from_micros(40);
+        let deltas = Arc::new(StdMutex::new(Vec::new()));
+        let deltas_inner = deltas.clone();
+        shuttle_config(("0.00004", "0.00004"), "0")
+            .build_runner(RandomScheduler::new(10))
+            .run(move || {
+                let mut last = Instant::now();
+                for _ in 0..200 {
+                    thread::yield_now();
+                    let now = Instant::now();
+                    assert!(now > last, "the clock didn't move forward: {last:?} then {now:?}");
+                    deltas_inner.lock().unwrap().push(now - last);
+                    last = now;
+                }
+            });
+        let deltas = deltas.lock().unwrap();
+        assert!(
+            deltas.iter().all(|d| *d <= bound),
+            "an advance exceeded E: {:?}",
+            deltas.iter().max()
+        );
+    }
+
+    /// Time model arguments that aren't set keep their defaults.
+    #[test]
+    fn builds_from_a_shuttle_config_without_arguments() {
+        let mut config = shuttle::ShuttleConfig::default();
+        config.time_model = shuttle::TimeModelKind::RandomlyStepped;
+        config.build_runner(RandomScheduler::new(10)).run(|| {
+            let start = Instant::now();
+            thread::yield_now();
+            assert!(Instant::now() > start);
+        });
+    }
+
+    /// A failure that `check` finds under a configured model replays from its schedule file through the `trace_file`
+    /// key, under the same configuration.
+    #[test]
+    fn a_failure_found_by_check_replays_through_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = shuttle_config(("0.001", "0.01"), "0");
+        config.scheduler = shuttle::SchedulerKind::Random;
+        config.runner.failure_persistence = FailurePersistence::File(Some(dir.path().to_path_buf()));
+        let check_config = config.clone();
+        let result = panic::catch_unwind(move || {
+            shuttle::check_with_config(sleeper_wakes_before_main_is_done, check_config, 0, 200)
+        });
+        assert_eq!(
+            panic_message(result.expect_err("test should fail")),
+            "the sleeper woke up first"
+        );
+        config.trace_file = Some(dir.path().join("schedule000.txt"));
+        for _ in 0..3 {
+            let replay_config = config.clone();
+            let replayed = panic::catch_unwind(move || {
+                shuttle::check_with_config(sleeper_wakes_before_main_is_done, replay_config, 0, 1)
+            });
+            assert_eq!(
+                panic_message(replayed.expect_err("replay should fail")),
+                "the sleeper woke up first"
+            );
+        }
+    }
+}

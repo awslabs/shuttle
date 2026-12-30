@@ -13,8 +13,8 @@ pub mod thread_support;
 pub mod time;
 
 pub use config::{
-    Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, UngracefulShutdownConfig,
-    UNGRACEFUL_SHUTDOWN_CONFIG,
+    config, Config, ContinuationFunctionBehavior, FailurePersistence, MaxSteps, SchedulerKind, ShuttleConfig,
+    TimeModelKind, UngracefulShutdownConfig, UNGRACEFUL_SHUTDOWN_CONFIG,
 };
 pub use runtime::runner::{PortfolioRunner, Runner};
 pub use sync_types::{ResourceSignature, ResourceType};
@@ -35,37 +35,42 @@ pub const SILENCE_WARNINGS: &str = "SHUTTLE_SILENCE_WARNINGS";
 /// Used in the annotation scheduler to specify where to write the annotations.
 pub const ANNOTATION_FILE: &str = "SHUTTLE_ANNOTATION_FILE";
 
+/// Where an `AnnotationScheduler` writes its output: `SHUTTLE_ANNOTATION_FILE`, read again on each
+/// call, then `config().annotation_file`, then `annotated.json`.
 #[cfg(feature = "annotation")]
 pub fn annotation_file() -> String {
-    std::env::var(ANNOTATION_FILE).unwrap_or_else(|_| "annotated.json".to_string())
+    // This variable is read again, unlike the rest of the configuration, because the annotation tests point it
+    // at a new temp file for each test while running. An empty value counts as unset.
+    std::env::var(ANNOTATION_FILE)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            let path = config::config().annotation_file.as_ref()?;
+            Some(path.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "annotated.json".to_string())
 }
 
 pub fn silence_warnings() -> bool {
-    std::env::var(SILENCE_WARNINGS).is_ok()
+    config::config().runner.silence_warnings
 }
 
 pub fn backtrace_enabled() -> bool {
-    // Read once. This is called from `Task::block` and `Task::sleep`, so on every block and every
-    // `Poll::Pending`, and `std::env::var` takes a lock on the environment and allocates a `String`.
-    // Profiling showed it at 7-9% of self time on lock-heavy workloads.
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var(CAPTURE_BACKTRACE).is_ok())
+    // Cached by `config()`. This is called on every block and every `Poll::Pending`, so it must
+    // not read the environment each time (that showed up as 7-9% of self time when profiled).
+    config::config().capture_backtrace
 }
 
 pub fn seed_from_env(fallback_seed: u64) -> u64 {
-    let seed_env = std::env::var(RANDOM_SEED);
-    match seed_env {
-        Ok(s) => match s.as_str().parse::<u64>() {
-            Ok(seed) => {
-                tracing::info!(
-                    "Initializing scheduler with the seed provided by {}: {}",
-                    RANDOM_SEED,
-                    seed
-                );
+    match config::config().random_seed {
+        Some(seed) => {
+            tracing::info!(
+                "Initializing scheduler with the seed provided by {}: {}",
+                RANDOM_SEED,
                 seed
-            }
-            Err(err) => panic!("The seed provided by {RANDOM_SEED} is not a valid u64: {err}"),
-        },
-        Err(_) => fallback_seed,
+            );
+            seed
+        }
+        None => fallback_seed,
     }
 }

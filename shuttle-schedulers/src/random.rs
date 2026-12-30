@@ -7,6 +7,8 @@ use shuttle_engine::scheduler::data::random::RandomDataSource;
 use shuttle_engine::scheduler::data::DataSource;
 use shuttle_engine::scheduler::{Schedule, Scheduler};
 use shuttle_engine::seed_from_env;
+use shuttle_engine::ShuttleConfig;
+use std::path::PathBuf;
 
 /// A scheduler that randomly chooses a runnable task at each context switch.
 ///
@@ -20,6 +22,8 @@ pub struct RandomScheduler {
     iterations: usize,
     data_source: RandomDataSource,
     current_seed: CurrentSeedDropGuard,
+    /// A file to write each iteration's seed to
+    always_persist_seed: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -60,8 +64,12 @@ impl RandomScheduler {
     ///
     /// If the `SHUTTLE_RANDOM_SEED` environment variable is set, then that seed will be used instead.
     pub fn new_from_seed(seed: u64, max_iterations: usize) -> Self {
-        let seed = seed_from_env(seed);
+        let always_persist_seed = shuttle_engine::config().always_persist_seed.clone();
+        Self::seeded(seed_from_env(seed), max_iterations, always_persist_seed)
+    }
 
+    /// A `RandomScheduler` that starts from exactly `seed`.
+    fn seeded(seed: u64, max_iterations: usize, always_persist_seed: Option<PathBuf>) -> Self {
         let rng = Pcg64Mcg::seed_from_u64(seed);
 
         Self {
@@ -70,11 +78,20 @@ impl RandomScheduler {
             iterations: 0,
             data_source: RandomDataSource::initialize(seed),
             current_seed: CurrentSeedDropGuard::default(),
+            always_persist_seed,
         }
     }
 }
 
 impl Scheduler for RandomScheduler {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::seeded(
+            config.random_seed.unwrap_or_else(|| OsRng.next_u64()),
+            config.iterations.unwrap_or(usize::MAX),
+            config.always_persist_seed.clone(),
+        )
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         if self.iterations >= self.max_iterations {
             self.current_seed.clear();
@@ -82,7 +99,7 @@ impl Scheduler for RandomScheduler {
         } else {
             self.iterations += 1;
             let seed = self.data_source.reinitialize();
-            if let Ok(path) = std::env::var("SHUTTLE_ALWAYS_PERSIST_SEED") {
+            if let Some(path) = &self.always_persist_seed {
                 std::fs::write(path, seed.to_string()).expect("Failed to write seed to file");
             }
             self.rng = Pcg64Mcg::seed_from_u64(seed);

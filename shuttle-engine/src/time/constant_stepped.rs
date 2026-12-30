@@ -7,6 +7,7 @@ use std::{
 use tracing::trace;
 
 use super::{Duration, Instant, TimeModel, SIMULATED_EPOCH};
+use crate::config::ShuttleConfig;
 
 // Timers are ordered by deadline, and then by id, which is creation order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,9 +39,26 @@ impl ConstantSteppedTimeModel {
             paused: false,
         }
     }
+
+    /// The earliest registered deadline, if any timer is registered.
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Duration> {
+        self.waiters.first_key_value().map(|(key, _)| key.deadline)
+    }
+
+    /// The number of registered timers.
+    pub(crate) fn timer_count(&self) -> usize {
+        self.waiters.len()
+    }
 }
 
 impl TimeModel for ConstantSteppedTimeModel {
+    fn build(config: &ShuttleConfig) -> Self {
+        let step: f64 = config
+            .time_model_arg("step_secs")
+            .expect("the constant_stepped time model needs the `step_secs` time model argument");
+        Self::new(std::time::Duration::from_secs_f64(step))
+    }
+
     fn pause(&mut self) {
         self.paused = true;
     }

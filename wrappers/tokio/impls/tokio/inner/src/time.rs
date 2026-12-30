@@ -349,10 +349,7 @@ pub fn interval(period: Duration) -> Interval {
 /// Panics if `period` is zero.
 pub fn interval_at(start: Instant, period: Duration) -> Interval {
     assert!(period > Duration::ZERO, "`period` must be non-zero.");
-    let remaining_ticks = std::env::var("SHUTTLE_INTERVAL_TICKS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(usize::MAX);
+    let remaining_ticks = shuttle::config().interval_ticks;
     Interval {
         period,
         missed_tick_behavior: MissedTickBehavior::default(),

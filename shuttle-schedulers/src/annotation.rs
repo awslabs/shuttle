@@ -1,6 +1,7 @@
 use shuttle_engine::annotations::{record_random, record_schedule, start_annotations, stop_annotations};
 use shuttle_engine::runtime::task::{Task, TaskId};
 use shuttle_engine::scheduler::{Schedule, Scheduler};
+use shuttle_engine::ShuttleConfig;
 
 /// An `AnnotationScheduler` wraps an inner `Scheduler` and enables the
 /// creation of an annotated schedule (for use with Shuttle Explorer).
@@ -19,6 +20,10 @@ impl<S: Scheduler> AnnotationScheduler<S> {
 }
 
 impl<S: Scheduler> Scheduler for AnnotationScheduler<S> {
+    fn build(config: &ShuttleConfig) -> Self {
+        Self::new(S::build(config))
+    }
+
     fn new_execution(&mut self) -> Option<Schedule> {
         self.0.new_execution()
     }

@@ -55,6 +55,8 @@ criterion = { version = "0.8", features = [
 futures = "0.3.24"
 pin-project = "1.0.12"
 pin-project-lite = "0.2.11"
+# For the random seed of each `shuttle_tokio::test` run.
+rand = "0.8.6"
 regex = "1.10.1"
 # 0.9.7 is the first `shuttle` with `current::try_get_current_task`, which `task_local!` uses. It is
 # also built on `shuttle-engine`, as 0.9.0 and 0.9.1 are not: with those, the `shuttle-engine` below

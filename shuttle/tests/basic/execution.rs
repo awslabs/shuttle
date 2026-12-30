@@ -15,14 +15,17 @@ fn basic_scheduler_test() {
     let counter = Arc::new(AtomicUsize::new(0));
     let counter_clone = Arc::clone(&counter);
 
-    check(move || {
-        counter.fetch_add(1, Ordering::SeqCst);
-        let counter_clone = Arc::clone(&counter);
-        thread::spawn(move || {
-            counter_clone.fetch_add(1, Ordering::SeqCst);
-        });
-        counter.fetch_add(1, Ordering::SeqCst);
-    });
+    check(
+        move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let counter_clone = Arc::clone(&counter);
+            thread::spawn(move || {
+                counter_clone.fetch_add(1, Ordering::SeqCst);
+            });
+            counter.fetch_add(1, Ordering::SeqCst);
+        },
+        1,
+    );
 
     assert_eq!(counter_clone.load(Ordering::SeqCst), 3);
 }

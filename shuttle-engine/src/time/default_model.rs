@@ -1,6 +1,7 @@
 use std::task::{Poll, Waker};
 
 use super::{constant_stepped::ConstantSteppedTimeModel, Duration, Instant, TimeModel};
+use crate::config::ShuttleConfig;
 
 /// The time model of [`Runner::new`](crate::Runner::new), which keeps how Shuttle behaved before time models:
 /// `thread::sleep` is a single scheduling point, after which the sleeping thread can run again right away, so tests
@@ -22,6 +23,10 @@ impl DefaultTimeModel {
 }
 
 impl TimeModel for DefaultTimeModel {
+    fn build(_config: &ShuttleConfig) -> Self {
+        Self::new()
+    }
+
     fn advance_to_next_deadline(&mut self) -> bool {
         self.inner.advance_to_next_deadline()
     }
