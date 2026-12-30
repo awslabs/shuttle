@@ -21,7 +21,7 @@ observe every operation:
   types (including 128-bit atomics).
 * `thread` — thread spawning, joining, parking, scoped threads, and thread-local storage.
 * `future` — the async equivalents: task spawning, `block_on`, and `yield_now`.
+* `hint` provides the functions in `std::hint`. Its `spin_loop` also yields to the Shuttle scheduler.
 
-Because these are drop-in mirrors rather than the real primitives, they only work inside a Shuttle
-test. Note also that they cover the concurrency surface of `std` rather than all of it, so code that
-uses parts of `std::sync` which Shuttle does not model will need to keep taking those from `std`.
+The modelled primitives require a Shuttle execution. Standard hints such as `hint::black_box`
+also work outside Shuttle. For parts of `std::sync` that Shuttle does not model, keep using `std`.
