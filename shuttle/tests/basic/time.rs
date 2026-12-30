@@ -1591,4 +1591,87 @@ mod randomly_stepped {
     fn zero_lower_advance_bound_is_rejected() {
         model(Duration::ZERO..=ms(1), Duration::ZERO);
     }
+
+    /// A `ShuttleConfig` that runs the randomly stepped model with E drawn from `advance_bound` (in seconds), as
+    /// `time_model = "randomly_stepped"` and `[time_model_args]` in a `shuttle.toml` would.
+    fn shuttle_config(advance_bound: (&str, &str), overshoot: &str) -> shuttle::ShuttleConfig {
+        let mut config = shuttle::ShuttleConfig::default();
+        config.time_model = shuttle::TimeModelKind::RandomlyStepped;
+        for (key, value) in [
+            ("advance_bound_min_secs", advance_bound.0),
+            ("advance_bound_max_secs", advance_bound.1),
+            ("overshoot_secs", overshoot),
+        ] {
+            config.time_model_args.insert(key.into(), value.into());
+        }
+        config
+    }
+
+    /// The model reads E from the time model arguments: with E fixed at 40 µs, every decision moves the clock forward
+    /// by at most 40 µs.
+    #[test]
+    fn builds_from_the_shuttle_config() {
+        let bound = Duration::from_micros(40);
+        let deltas = Arc::new(StdMutex::new(Vec::new()));
+        let deltas_inner = deltas.clone();
+        shuttle_config(("0.00004", "0.00004"), "0")
+            .build_runner(RandomScheduler::new(10))
+            .run(move || {
+                let mut last = Instant::now();
+                for _ in 0..200 {
+                    thread::yield_now();
+                    let now = Instant::now();
+                    assert!(now > last, "the clock didn't move forward: {last:?} then {now:?}");
+                    deltas_inner.lock().unwrap().push(now - last);
+                    last = now;
+                }
+            });
+        let deltas = deltas.lock().unwrap();
+        assert!(
+            deltas.iter().all(|d| *d <= bound),
+            "an advance exceeded E: {:?}",
+            deltas.iter().max()
+        );
+    }
+
+    /// Time model arguments that aren't set keep their defaults.
+    #[test]
+    fn builds_from_a_shuttle_config_without_arguments() {
+        let mut config = shuttle::ShuttleConfig::default();
+        config.time_model = shuttle::TimeModelKind::RandomlyStepped;
+        config.build_runner(RandomScheduler::new(10)).run(|| {
+            let start = Instant::now();
+            thread::yield_now();
+            assert!(Instant::now() > start);
+        });
+    }
+
+    /// A failure that `check` finds under a configured model replays from its schedule file through the `trace_file`
+    /// key, under the same configuration.
+    #[test]
+    fn a_failure_found_by_check_replays_through_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = shuttle_config(("0.001", "0.01"), "0");
+        config.scheduler = shuttle::SchedulerKind::Random;
+        config.runner.failure_persistence = FailurePersistence::File(Some(dir.path().to_path_buf()));
+        let check_config = config.clone();
+        let result = panic::catch_unwind(move || {
+            shuttle::check_with_config(sleeper_wakes_before_main_is_done, check_config, 0, 200)
+        });
+        assert_eq!(
+            panic_message(result.expect_err("test should fail")),
+            "the sleeper woke up first"
+        );
+        config.trace_file = Some(dir.path().join("schedule000.txt"));
+        for _ in 0..3 {
+            let replay_config = config.clone();
+            let replayed = panic::catch_unwind(move || {
+                shuttle::check_with_config(sleeper_wakes_before_main_is_done, replay_config, 0, 1)
+            });
+            assert_eq!(
+                panic_message(replayed.expect_err("replay should fail")),
+                "the sleeper woke up first"
+            );
+        }
+    }
 }

@@ -5,6 +5,7 @@ use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use tracing::{debug, trace};
 
+use crate::config::ShuttleConfig;
 use crate::runtime::execution::ExecutionState;
 
 use super::{constant_stepped::ConstantSteppedTimeModel, Duration, Instant, TimeModel, SIMULATED_EPOCH};
@@ -118,6 +119,24 @@ impl RandomlySteppedTimeModel {
 }
 
 impl TimeModel for RandomlySteppedTimeModel {
+    /// Builds the model from the time model arguments `advance_bound_min_secs`, `advance_bound_max_secs`,
+    /// `overshoot_secs` and `max_virtual_time_secs`. An argument that isn't set keeps its value from
+    /// [`RandomlySteppedConfig::default`].
+    fn build(config: &ShuttleConfig) -> Self {
+        let default = RandomlySteppedConfig::default();
+        let secs = |key: &str, default: Duration| {
+            config
+                .time_model_arg::<f64>(key)
+                .map_or(default, Duration::from_secs_f64)
+        };
+        Self::new(RandomlySteppedConfig {
+            advance_bound: secs("advance_bound_min_secs", *default.advance_bound.start())
+                ..=secs("advance_bound_max_secs", *default.advance_bound.end()),
+            overshoot: secs("overshoot_secs", default.overshoot),
+            max_virtual_time: secs("max_virtual_time_secs", default.max_virtual_time),
+        })
+    }
+
     fn advance_to_next_deadline(&mut self) -> bool {
         // Past the bound on virtual time, nothing is left that could wake a task, so Shuttle reports a deadlock.
         match self.inner.next_deadline() {

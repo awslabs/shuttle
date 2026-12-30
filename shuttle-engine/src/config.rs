@@ -1,6 +1,9 @@
 use crate::runtime::runner::Runner;
 use crate::scheduler::Scheduler;
-use crate::time::{constant_stepped::ConstantSteppedTimeModel, frozen::FrozenTimeModel, TimeModel};
+use crate::time::{
+    constant_stepped::ConstantSteppedTimeModel, frozen::FrozenTimeModel, randomly_stepped::RandomlySteppedTimeModel,
+    TimeModel,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -308,6 +311,9 @@ impl ShuttleConfig {
             TimeModelKind::ConstantStepped => {
                 Runner::new_with_time_model(scheduler, ConstantSteppedTimeModel::build(self), config)
             }
+            TimeModelKind::RandomlyStepped => {
+                Runner::new_with_time_model(scheduler, RandomlySteppedTimeModel::build(self), config)
+            }
         }
     }
 
@@ -539,6 +545,10 @@ pub enum TimeModelKind {
     /// step is the `step_secs` time model argument
     #[serde(alias = "CONSTANT_STEPPED")]
     ConstantStepped,
+    /// [`RandomlySteppedTimeModel`], configured by the time model arguments that
+    /// [`RandomlySteppedTimeModel::build`](crate::time::TimeModel::build) reads
+    #[serde(alias = "RANDOMLY_STEPPED")]
+    RandomlyStepped,
 }
 
 /// Which scheduler the `check` functions run.
