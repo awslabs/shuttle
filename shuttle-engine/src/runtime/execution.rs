@@ -33,6 +33,30 @@ scoped_thread_local! {
     static EXECUTION_STATE: RefCell<ExecutionState>
 }
 
+// Kept outside `EXECUTION_STATE` so `ExecutionState::failing_task` can identify the panicking
+// task from the panic hook even when a panic occurs while `EXECUTION_STATE` is borrowed.
+scoped_thread_local! {
+    static CURRENT_TASK_STATE: CurrentTaskState
+}
+
+struct CurrentTaskState {
+    current_task: Cell<ScheduledTask>,
+    teardown_step: Cell<Option<TeardownStep>>,
+    task_names: RefCell<SmallVec<[Option<String>; DEFAULT_INLINE_TASKS]>>,
+    failed_task: RefCell<Option<String>>,
+}
+
+impl CurrentTaskState {
+    fn new() -> Self {
+        Self {
+            current_task: Cell::new(ScheduledTask::None),
+            teardown_step: Cell::new(None),
+            task_names: RefCell::new(SmallVec::new()),
+            failed_task: RefCell::new(None),
+        }
+    }
+}
+
 thread_local! {
     // Whether the panic hook stays silent, because execution teardown ignores the panics it catches
     // now (see `ExecutionState::tear_down`). Outside `EXECUTION_STATE`, so that the hook can read it
@@ -256,7 +280,8 @@ impl Execution {
         crate::runtime::failure::forget_persisted_schedule();
         UNGRACEFUL_SHUTDOWN_CONFIG.set(config.ungraceful_shutdown_config);
 
-        EXECUTION_STATE.set(&state, move || {
+        let current_task_state = CurrentTaskState::new();
+        CURRENT_TASK_STATE.set(&current_task_state, || EXECUTION_STATE.set(&state, move || {
             // Spawn `f` as the first task
             ExecutionState::spawn_main_thread(
                 Box::new(move || thread_fn(f, true, Default::default())),
@@ -307,7 +332,7 @@ impl Execution {
                     None => {}
                 },
             }
-        });
+        }));
     }
 
     /// Report the failure of the execution, and return how to fail the test with it once the
@@ -315,7 +340,8 @@ impl Execution {
     fn failure(e: StepError, config: &Config) -> Failure {
         persist_failure(config);
         // Teardown changes the current task, so remember which task failed for the panic hook.
-        ExecutionState::with(|state| state.failed_task = state.try_current().map(Task::display_name));
+        let failed_name = ExecutionState::with(|state| state.try_current().map(Task::display_name));
+        CURRENT_TASK_STATE.with(|cts| *cts.failed_task.borrow_mut() = failed_name);
 
         match e {
             StepError::TaskFailure(payload) => {
@@ -439,7 +465,7 @@ impl Execution {
                 state.schedule()?;
                 state.advance_to_next_task();
 
-                match state.current_task {
+                match state.current_task() {
                     ScheduledTask::Some(tid) => {
                         let task = state.get(tid);
                         Ok(Some(
@@ -506,7 +532,7 @@ impl Execution {
                     // If `immediately_return_on_panic` is set, we will then return. If we don't do this, then we run the risk of panicking
                     // again in some other task, which would result in the test aborting.
                     if immediately_return_on_panic && std::thread::panicking() {
-                        ExecutionState::with(|state| state.current_task = ScheduledTask::Stopped);
+                        ExecutionState::with(|state| state.set_current_task(ScheduledTask::Stopped));
                         return Err(StepError::TaskPanicEarlyReturn);
                     }
                 }
@@ -524,10 +550,7 @@ pub struct ExecutionState {
     pub config: Config,
     // invariant: tasks are never removed from this list, until execution teardown drops them all
     tasks: SmallVec<[Task; DEFAULT_INLINE_TASKS]>,
-    // invariant: if this transitions to Stopped or Finished, it can never change again, except that
-    // execution teardown makes a failed execution Stopped, and makes each task that it tears down the
-    // current task while it does (see `tear_down`)
-    current_task: ScheduledTask,
+    // Note: `current_task` lives in `CURRENT_TASK_STATE` so `failing_task` can read it while borrowed.
     // the task the scheduler has chosen to run next
     next_task: ScheduledTask,
     // whether the current task has asked to yield
@@ -544,10 +567,6 @@ pub struct ExecutionState {
 
     // the state of execution teardown, while the execution is being torn down (see `tear_down`)
     teardown: Option<Teardown>,
-
-    // the name of the task that failed the execution, if a task did, for the panic hook to report
-    // once the execution has been torn down (see `failing_task`)
-    failed_task: Option<String>,
 
     // the task that switched out while unwinding a panic, if it may be unwinding it still, with
     // whether it is detached otherwise: it is attached until it has finished unwinding (see
@@ -879,7 +898,6 @@ impl ExecutionState {
         Self {
             config,
             tasks: SmallVec::new(),
-            current_task: ScheduledTask::None,
             next_task: ScheduledTask::None,
             has_yielded: false,
             context_switches: 0,
@@ -887,7 +905,6 @@ impl ExecutionState {
             storage: StorageMap::new(),
             scheduler,
             teardown: None,
-            failed_task: None,
             unwinding_task: None,
             switched_out_unwinding: false,
             #[cfg(debug_assertions)]
@@ -1221,9 +1238,10 @@ impl ExecutionState {
         // out is unwinding a panic still (see `record_unwinding_task`).
         let unwinding = std::thread::panicking();
         let lost_panic = Self::with(|state| {
-            state.current_task = kind.final_state();
+            state.set_current_task(kind.final_state());
             state.next_task = ScheduledTask::None;
             state.teardown = Some(Teardown::new(kind, CurrentSchedule::len()));
+            CURRENT_TASK_STATE.with(|cts| cts.teardown_step.set(Some(TeardownStep::Idle)));
             if kind != TeardownKind::Failed && unwinding {
                 let unwinding_task = state.unwinding_task.take().map(|(id, _)| id);
                 plan.unwinding_task = unwinding_task.filter(|&id| state.get(id).suspended());
@@ -1328,11 +1346,15 @@ impl ExecutionState {
         for (_, labels) in labels {
             report.catch(move || drop(labels));
         }
-        let tasks = Self::with(|state| std::mem::take(&mut state.tasks));
+        let tasks = Self::with(|state| {
+            CURRENT_TASK_STATE.with(|cts| cts.task_names.borrow_mut().clear());
+            std::mem::take(&mut state.tasks)
+        });
         report.catch(move || drop(tasks));
 
         Self::with(|state| {
             state.teardown = None;
+            CURRENT_TASK_STATE.with(|cts| cts.teardown_step.set(None));
             #[cfg(debug_assertions)]
             {
                 state.has_cleaned_up = true;
@@ -1460,7 +1482,7 @@ impl ExecutionState {
         let teardown = self.teardown_mut();
         if teardown.kind == TeardownKind::Finished {
             teardown.kind = TeardownKind::Failed;
-            self.current_task = TeardownKind::Failed.final_state();
+            self.set_current_task(TeardownKind::Failed.final_state());
         }
     }
 
@@ -1740,17 +1762,22 @@ impl ExecutionState {
             TeardownStep::Static => TaskId(0),
             TeardownStep::Idle => unreachable!("teardown is always doing something during a step"),
         };
-        self.current_task = ScheduledTask::Some(id);
+        self.set_current_task(ScheduledTask::Some(id));
         self.teardown_mut().step = step;
+        CURRENT_TASK_STATE.with(|cts| cts.teardown_step.set(Some(step)));
         TEARDOWN_STEP_PANICS.set(0);
         crate::annotations::record_teardown_step(id);
     }
 
     /// End the step that `begin_teardown_step` began, if one is under way.
     fn end_teardown_step(&mut self) {
-        let teardown = self.teardown_mut();
-        teardown.step = TeardownStep::Idle;
-        self.current_task = teardown.kind.final_state();
+        let final_state = {
+            let teardown = self.teardown_mut();
+            teardown.step = TeardownStep::Idle;
+            teardown.kind.final_state()
+        };
+        self.set_current_task(final_state);
+        CURRENT_TASK_STATE.with(|cts| cts.teardown_step.set(Some(TeardownStep::Idle)));
     }
 
     fn teardown(&self) -> &Teardown {
@@ -1831,7 +1858,7 @@ impl ExecutionState {
 
     /// Determine whether the execution has finished.
     pub fn is_finished(&self) -> bool {
-        self.current_task == ScheduledTask::Stopped || self.current_task == ScheduledTask::Finished
+        matches!(self.current_task(), ScheduledTask::Stopped | ScheduledTask::Finished)
     }
 
     /// Invoke the scheduler to decide which task to schedule next. Returns true if the chosen task
@@ -1861,7 +1888,7 @@ impl ExecutionState {
             }
 
             debug_assert!(
-                matches!(state.current_task, ScheduledTask::Some(_)) && state.next_task == ScheduledTask::None,
+                matches!(state.current_task(), ScheduledTask::Some(_)) && state.next_task == ScheduledTask::None,
                 "we're inside a task and scheduler should not yet have run"
             );
 
@@ -1873,7 +1900,7 @@ impl ExecutionState {
 
             // If the next task is the same as the current one, we can skip the context switch
             // and just advance to the next task immediately.
-            if state.current_task == state.next_task {
+            if state.current_task() == state.next_task {
                 state.advance_to_next_task();
                 Ok(false)
             } else {
@@ -1896,7 +1923,7 @@ impl ExecutionState {
     fn record_unwinding_task(&mut self) {
         debug_assert!(self.unwinding_task.is_none());
         self.switched_out_unwinding = true;
-        if let Some(me) = self.current_task.id() {
+        if let Some(me) = self.current_task().id() {
             let detached = std::mem::replace(&mut self.get_mut(me).detached, false);
             self.unwinding_task = Some((me, detached));
         }
@@ -2021,8 +2048,8 @@ impl ExecutionState {
         match &self.teardown {
             Some(teardown) => teardown.kind.abandons(),
             None => {
-                assert_ne!(self.current_task, ScheduledTask::Finished);
-                self.current_task == ScheduledTask::Stopped
+                assert_ne!(self.current_task(), ScheduledTask::Finished);
+                self.current_task() == ScheduledTask::Stopped
             }
         }
     }
@@ -2032,7 +2059,7 @@ impl ExecutionState {
     pub(crate) fn execution_stopped() -> bool {
         Self::try_with(|state| match &state.teardown {
             Some(teardown) => teardown.kind.abandons(),
-            None => state.current_task == ScheduledTask::Stopped,
+            None => state.current_task() == ScheduledTask::Stopped,
         })
         .unwrap_or(false)
     }
@@ -2041,10 +2068,20 @@ impl ExecutionState {
     ///
     /// Because this method may be called from a panic hook, it must not panic.
     pub fn failing_task() -> String {
-        Self::try_with(|state| {
-            if let Some(task) = state.try_current() {
-                let name = task.display_name();
-                match state.teardown.as_ref().map(|teardown| teardown.step) {
+        if !CURRENT_TASK_STATE.is_set() {
+            return format!(
+                "Tried to get ExecutionState, but got the following error: {:?}",
+                ExecutionStateBorrowError::NotSet
+            );
+        }
+        CURRENT_TASK_STATE.with(|cts| {
+            let current_name = cts.current_task.get().id().and_then(|id| {
+                let names = cts.task_names.try_borrow().ok()?;
+                let name = names.get(id.0)?;
+                Some(name.clone().unwrap_or_else(|| format!("task-{}", id.0)))
+            });
+            if let Some(name) = current_name {
+                match cts.teardown_step.get() {
                     None | Some(TeardownStep::Idle) => name,
                     Some(TeardownStep::Static) => format!("{name} (dropping a static at the end of the execution)"),
                     Some(TeardownStep::FinishUnwinding(_)) => {
@@ -2052,14 +2089,13 @@ impl ExecutionState {
                     }
                     Some(_) => format!("{name} (being dropped at the end of the execution)"),
                 }
-            } else if let Some(name) = &state.failed_task {
+            } else if let Some(name) = cts.failed_task.try_borrow().ok().and_then(|f| f.clone()) {
                 // The task that failed the execution, which has been torn down since.
-                name.clone()
+                name
             } else {
                 "<unknown>".into()
             }
         })
-        .unwrap_or_else(|e| format!("Tried to get ExecutionState, but got the following error: {e:?}"))
     }
 
     /// Generate a random u64 from the current scheduler and return it.
@@ -2075,16 +2111,26 @@ impl ExecutionState {
         })
     }
 
+    #[inline]
+    fn current_task(&self) -> ScheduledTask {
+        CURRENT_TASK_STATE.with(|cts| cts.current_task.get())
+    }
+
+    #[inline]
+    fn set_current_task(&mut self, task: ScheduledTask) {
+        CURRENT_TASK_STATE.with(|cts| cts.current_task.set(task));
+    }
+
     pub fn current(&self) -> &Task {
-        self.get(self.current_task.id().expect("there is no current task"))
+        self.get(self.current_task().id().expect("there is no current task"))
     }
 
     pub fn current_mut(&mut self) -> &mut Task {
-        self.get_mut(self.current_task.id().expect("there is no current task"))
+        self.get_mut(self.current_task().id().expect("there is no current task"))
     }
 
     pub fn try_current(&self) -> Option<&Task> {
-        self.try_get(self.current_task.id()?)
+        self.try_get(self.current_task().id()?)
     }
 
     pub fn get(&self, id: TaskId) -> &Task {
@@ -2095,6 +2141,7 @@ impl ExecutionState {
     /// new id is always greater than every existing one and `live_tasks` stays sorted.
     fn add_task(&mut self, task: Task) {
         debug_assert!(self.live_tasks.last().is_none_or(|last| *last < task.id()));
+        CURRENT_TASK_STATE.with(|cts| cts.task_names.borrow_mut().push(task.name()));
         self.live_tasks.push(task.id());
         self.tasks.push(task);
     }
@@ -2114,7 +2161,7 @@ impl ExecutionState {
 
     /// Mark the current task as finished and drop it from the set of live tasks.
     fn finish_current_task(&mut self) {
-        self.finish_task(self.current_task.id().unwrap());
+        self.finish_task(self.current_task().id().unwrap());
     }
 
     pub fn get_mut(&mut self, id: TaskId) -> &mut Task {
@@ -2288,7 +2335,7 @@ impl ExecutionState {
         self.next_task = self
             .scheduler
             .borrow_mut()
-            .next_task(task_refs, self.current_task.id(), is_yielding)
+            .next_task(task_refs, self.current_task().id(), is_yielding)
             .map(ScheduledTask::Some)
             .unwrap_or(ScheduledTask::Stopped);
 
@@ -2329,9 +2376,10 @@ impl ExecutionState {
     /// Set the next task as the current task
     fn advance_to_next_task(&mut self) {
         debug_assert_ne!(self.next_task, ScheduledTask::None);
-        self.current_task = self.next_task.take();
+        let next = self.next_task.take();
+        self.set_current_task(next);
 
-        if let ScheduledTask::Some(tid) = self.current_task {
+        if let ScheduledTask::Some(tid) = next {
             CurrentSchedule::push_task(tid);
         }
     }
@@ -2393,4 +2441,181 @@ fn task_may_have_own_default(state: &ExecutionState) -> bool {
             tracing::dispatcher::get_default(|nested| nested.is::<NoSubscriber>())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::runner::Runner;
+
+    #[derive(Debug, Default)]
+    struct SingleRunScheduler {
+        ran: bool,
+    }
+
+    impl Scheduler for SingleRunScheduler {
+        fn new_execution(&mut self) -> Option<Schedule> {
+            if self.ran {
+                None
+            } else {
+                self.ran = true;
+                Some(Schedule::new(0))
+            }
+        }
+
+        fn next_task(
+            &mut self,
+            runnable_tasks: &[&Task],
+            _current: Option<TaskId>,
+            _is_yielding: bool,
+        ) -> Option<TaskId> {
+            runnable_tasks.first().map(|t| t.id())
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+    }
+
+    fn run_once<F: Fn() + Send + Sync + 'static>(f: F) {
+        let runner = Runner::new(SingleRunScheduler::default(), Config::default());
+        runner.run(f);
+    }
+
+    #[test]
+    fn failing_task_outside_execution_reports_not_set() {
+        assert_eq!(
+            ExecutionState::failing_task(),
+            "Tried to get ExecutionState, but got the following error: NotSet"
+        );
+    }
+
+    #[test]
+    fn failing_task_while_execution_state_is_borrowed_reports_current_task() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let obs = Arc::clone(&observed);
+
+        run_once(move || {
+            obs.lock()
+                .unwrap()
+                .push(ExecutionState::with(|_| ExecutionState::failing_task()));
+
+            let obs_named = Arc::clone(&obs);
+            ExecutionState::spawn_thread(
+                Box::new(move || {
+                    obs_named
+                        .lock()
+                        .unwrap()
+                        .push(ExecutionState::with(|_| ExecutionState::failing_task()));
+                }),
+                Config::default().stack_size,
+                Some("worker".to_string()),
+                None,
+                Location::caller(),
+            );
+
+            let obs_unnamed = Arc::clone(&obs);
+            ExecutionState::spawn_thread(
+                Box::new(move || {
+                    obs_unnamed
+                        .lock()
+                        .unwrap()
+                        .push(ExecutionState::with(|_| ExecutionState::failing_task()));
+                }),
+                Config::default().stack_size,
+                None,
+                None,
+                Location::caller(),
+            );
+
+            thread::switch();
+        });
+
+        let msgs = observed.lock().unwrap().clone();
+        assert_eq!(msgs, vec!["main-thread", "worker", "task-2"]);
+    }
+
+    #[test]
+    fn failing_task_while_borrowed_in_teardown_includes_teardown_context() {
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_clone = Arc::clone(&observed);
+
+        struct ObserveOnDrop(Arc<std::sync::Mutex<Vec<String>>>);
+        impl Drop for ObserveOnDrop {
+            fn drop(&mut self) {
+                let msg = ExecutionState::with(|_| ExecutionState::failing_task());
+                self.0.lock().unwrap().push(msg);
+            }
+        }
+
+        run_once(move || {
+            let guard = ObserveOnDrop(Arc::clone(&observed_clone));
+            let fid = ExecutionState::spawn_future(
+                async move {
+                    let _g = guard;
+                    std::future::pending::<()>().await;
+                },
+                Config::default().stack_size,
+                None,
+                Location::caller(),
+            );
+            ExecutionState::with(|state| state.get_mut(fid).detach());
+        });
+
+        let msgs = observed.lock().unwrap().clone();
+        assert_eq!(msgs, vec!["task-1 (being dropped at the end of the execution)"]);
+    }
+
+    #[test]
+    fn scheduler_panic_while_execution_state_is_borrowed_identifies_task() {
+        #[derive(Debug, Default)]
+        struct PanickingScheduler {
+            ran: bool,
+            steps: usize,
+            observed_failing_task: Arc<std::sync::Mutex<Option<String>>>,
+        }
+
+        impl Scheduler for PanickingScheduler {
+            fn new_execution(&mut self) -> Option<Schedule> {
+                if self.ran {
+                    None
+                } else {
+                    self.ran = true;
+                    Some(Schedule::new(0))
+                }
+            }
+
+            fn next_task(
+                &mut self,
+                runnable_tasks: &[&Task],
+                _current: Option<TaskId>,
+                _is_yielding: bool,
+            ) -> Option<TaskId> {
+                self.steps += 1;
+                if self.steps == 2 {
+                    *self.observed_failing_task.lock().unwrap() = Some(ExecutionState::failing_task());
+                    panic!("scheduler boom");
+                }
+                runnable_tasks.first().map(|t| t.id())
+            }
+
+            fn next_u64(&mut self) -> u64 {
+                0
+            }
+        }
+
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let scheduler = PanickingScheduler {
+            observed_failing_task: Arc::clone(&observed),
+            ..Default::default()
+        };
+        let runner = Runner::new(scheduler, Config::default());
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runner.run(|| {
+                thread::switch();
+            });
+        }));
+        assert!(err.is_err());
+        assert_eq!(observed.lock().unwrap().as_deref(), Some("main-thread"));
+    }
 }
